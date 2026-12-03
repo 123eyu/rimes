@@ -401,53 +401,6 @@ def check_or_write(path: Path, expected: bytes, *, check: bool) -> None:
         path.write_bytes(expected)
 
 
-def sync_release_assets(
-    entries: list[dict[str, Any]], output_dir: Path, *, check: bool
-) -> None:
-    if output_dir.is_symlink():
-        raise CatalogError(f"release asset directory is a symlink: {output_dir}")
-    expected: dict[str, bytes] = {}
-    for entry in entries:
-        asset_name = entry["downloadAssetName"]
-        if asset_name is None:
-            continue
-        source = PLUGIN_MANIFEST_ROOT / entry["id"] / "manifest.json"
-        try:
-            expected[asset_name] = source.read_bytes()
-        except OSError as error:
-            raise CatalogError(
-                f"cannot read {source.relative_to(ROOT)}: {error}"
-            )
-
-    if check:
-        try:
-            actual_names = {
-                path.name
-                for path in output_dir.iterdir()
-                if path.is_file() and not path.is_symlink()
-            }
-        except OSError as error:
-            raise CatalogError(f"cannot read release asset directory: {error}")
-        if actual_names != set(expected):
-            raise CatalogError(
-                "release asset set drifted "
-                f"(expected={sorted(expected)}, actual={sorted(actual_names)})"
-            )
-        for name, data in expected.items():
-            path = output_dir / name
-            if path.is_symlink() or path.read_bytes() != data:
-                raise CatalogError(f"release asset is stale or unsafe: {path}")
-        return
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    for name, data in expected.items():
-        path = output_dir / name
-        if path.is_symlink():
-            raise CatalogError(f"release asset path is a symlink: {path}")
-        if not path.exists() or path.read_bytes() != data:
-            path.write_bytes(data)
-
-
 def run(*, check: bool) -> None:
     catalog = read_catalog()
     projected = []
@@ -495,46 +448,13 @@ def main() -> int:
         action="store_true",
         help="verify generated artifacts without changing files",
     )
-    release_group = parser.add_mutually_exclusive_group()
-    release_group.add_argument(
-        "--stage-release-assets",
-        type=Path,
-        metavar="DIR",
-        help="verify the catalog, then stage immutable optional manifests in DIR",
-    )
-    release_group.add_argument(
-        "--check-release-assets",
-        type=Path,
-        metavar="DIR",
-        help="verify the catalog and the exact immutable manifests already in DIR",
-    )
     args = parser.parse_args()
     try:
-        release_assets = args.stage_release_assets or args.check_release_assets
-        if release_assets is not None:
-            if args.check:
-                raise CatalogError(
-                    "--check cannot be combined with a release asset operation"
-                )
-            run(check=True)
-            catalog = read_catalog()
-            entries = validate_catalog(catalog)
-            sync_release_assets(
-                entries,
-                release_assets,
-                check=args.check_release_assets is not None,
-            )
-        else:
-            run(check=args.check)
+        run(check=args.check)
     except CatalogError as error:
         print(f"buffer plug-in catalog: {error}", file=sys.stderr)
         return 1
-    if args.stage_release_assets is not None:
-        action = "release assets staged"
-    elif args.check_release_assets is not None:
-        action = "release assets verified"
-    else:
-        action = "verified" if args.check else "synchronized"
+    action = "verified" if args.check else "synchronized"
     print(f"buffer plug-in catalog {action}")
     return 0
 
