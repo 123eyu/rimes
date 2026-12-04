@@ -5411,14 +5411,19 @@ final class SettingsWindowController: NSObject, NSTextFieldDelegate, NSWindowDel
             guard response == .OK, let url = panel.url else { return }
             self?.settingsStatusLabel.stringValue = "正在配置 Capsule 云端同步…"
             self?.settingsStatusLabel.textColor = RimeUI.textMuted
-            CapsuleCloudSyncController.shared.configure(folderURL: url) {
-                [weak self] result in
+            CapsuleCloudFolderSetup.configure(
+                .shared,
+                folderURL: url,
+                window: self?.window
+            ) { [weak self] result in
                 switch result {
                 case .success:
                     self?.settingsStatusLabel.stringValue = "已启用 Capsule 云端自动同步"
                     self?.settingsStatusLabel.textColor = RimeUI.textMuted
                 case let .failure(error):
                     self?.presentCapsuleCloudSyncError(error)
+                case nil:
+                    self?.settingsStatusLabel.stringValue = ""
                 }
             }
         }

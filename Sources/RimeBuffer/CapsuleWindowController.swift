@@ -2326,8 +2326,12 @@ final class CapsulePaneViewController: NSViewController,
         }
         let handle: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             guard response == .OK, let url = panel.url else { return }
-            cloudSyncController.configure(folderURL: url) { [weak self] result in
-                if case let .failure(error) = result {
+            CapsuleCloudFolderSetup.configure(
+                cloudSyncController,
+                folderURL: url,
+                window: self?.view.window
+            ) { [weak self] result in
+                if case let .failure(error)? = result {
                     self?.presentCloudSyncError(error)
                 }
             }

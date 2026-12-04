@@ -1463,8 +1463,198 @@ func runCapsuleCloudSyncSmokeTest() -> Bool {
         )
     }
 
+    if let failure = capsuleCloudSyncPlainFolderScenarios() {
+        return capsuleCloudSyncSmokeFail(failure)
+    }
+
     print("Capsule cloud-folder sync smoke: OK")
     return true
+}
+
+/// Ordinary folders mirrored by Syncthing, 坚果云 and similar tools: they
+/// need an explicit opt-in, may hold tool metadata, deliver files in any
+/// order, and leave renamed conflict copies beside records.
+private func capsuleCloudSyncPlainFolderScenarios() -> String? {
+    let fileManager = FileManager.default
+    let root = fileManager.temporaryDirectory.appendingPathComponent(
+        "rimes-capsule-plain-folder-smoke-\(UUID().uuidString)",
+        isDirectory: true
+    )
+    defer { try? fileManager.removeItem(at: root) }
+    let cloudRoot = root.appendingPathComponent("Sync", isDirectory: true)
+    let localA = root.appendingPathComponent("a/capsule", isDirectory: true)
+    let localB = root.appendingPathComponent("b/capsule", isDirectory: true)
+    let baseDate = Date(timeIntervalSince1970: 1_788_300_000)
+    let clock = CapsuleCloudSyncSmokeClock(baseDate)
+    let storeA = CapsuleContentStore(rootURL: localA, now: { clock.value })
+    let storeB = CapsuleContentStore(rootURL: localB, now: { clock.value })
+    do {
+        try fileManager.createDirectory(
+            at: cloudRoot.appendingPathComponent(".stfolder"),
+            withIntermediateDirectories: true
+        )
+        try Data("// syncthing\n".utf8).write(
+            to: cloudRoot.appendingPathComponent(".stignore")
+        )
+        try capsuleCloudSyncSmokeMakeEmpty(storeA)
+        try capsuleCloudSyncSmokeMakeEmpty(storeB)
+
+        do {
+            _ = try CapsuleCloudSyncRootValidator.validate(
+                cloudRoot,
+                localCapsuleRoot: localA,
+                requireUbiquitous: true
+            )
+            return "plain folder accepted without confirmation"
+        } catch CapsuleCloudSyncError.notCloudManaged {
+        }
+        _ = try CapsuleCloudSyncRootValidator.validate(
+            cloudRoot,
+            localCapsuleRoot: localA,
+            requireUbiquitous: false
+        )
+
+        let libraryID = try CapsuleCloudSyncEngine.prepareLibrary(at: cloudRoot)
+        let engineA = CapsuleCloudSyncEngine(
+            contentStore: storeA,
+            localRootURL: localA,
+            cloudRootURL: cloudRoot,
+            stateURL: root.appendingPathComponent("a/sync/state.json"),
+            libraryID: libraryID,
+            now: { clock.value }
+        )
+        let engineB = CapsuleCloudSyncEngine(
+            contentStore: storeB,
+            localRootURL: localB,
+            cloudRootURL: cloudRoot,
+            stateURL: root.appendingPathComponent("b/sync/state.json"),
+            libraryID: libraryID,
+            now: { clock.value }
+        )
+
+        // A sync tool's renamed copy must be kept as a conflict, not halt sync.
+        let note = try storeA.put(CapsuleContentWriteRequest(
+            type: .note,
+            title: "Plain folder note",
+            content: "from device A"
+        ))
+        _ = try engineA.synchronize()
+        let entries = cloudRoot.appendingPathComponent("v1/entries")
+        let canonical = entries.appendingPathComponent(
+            "\(note.id.uuidString.lowercased()).md"
+        )
+        let copyData = try Data(contentsOf: canonical)
+        let syncthingCopy = entries.appendingPathComponent(
+            "\(note.id.uuidString.lowercased()).sync-conflict-20261204-101010-ABCDEFG.md"
+        )
+        try copyData.write(to: syncthingCopy)
+        let tombstoneCopy = cloudRoot.appendingPathComponent(
+            "v1/tombstones/\(note.id.uuidString.lowercased()) (conflicted copy 2026-12-04).json"
+        )
+        try Data("{}".utf8).write(to: tombstoneCopy)
+        let download = try engineB.synchronize()
+        let retained = cloudRoot.appendingPathComponent(
+            "v1/conflicts/\(note.id.uuidString.lowercased())"
+        )
+        let retainedNames = (try? fileManager.contentsOfDirectory(
+            atPath: retained.path
+        )) ?? []
+        guard download.downloaded == 1,
+              download.conflicts >= 2,
+              !fileManager.fileExists(atPath: syncthingCopy.path),
+              !fileManager.fileExists(atPath: tombstoneCopy.path),
+              retainedNames.filter({ $0.contains("-sync-tool-") }).count == 2,
+              try storeB.record(id: note.id).content == "from device A" else {
+            return "sync-tool conflict copies are retained without stopping sync"
+        }
+
+        // An entry can arrive before its media file.
+        let source = root.appendingPathComponent("fixture.png")
+        try Data([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01])
+            .write(to: source)
+        clock.value = baseDate.addingTimeInterval(10)
+        let image = try storeA.put(CapsuleContentWriteRequest(
+            type: .image,
+            title: "Plain folder image",
+            content: source.path
+        ))
+        _ = try engineA.synchronize()
+        let assets = cloudRoot.appendingPathComponent("v1/assets")
+        guard let assetName = try fileManager.contentsOfDirectory(
+            atPath: assets.path
+        ).first(where: { $0.hasSuffix(".png") }) else {
+            return "plain folder image upload"
+        }
+        let assetURL = assets.appendingPathComponent(assetName)
+        let held = root.appendingPathComponent("held-asset")
+        try fileManager.moveItem(at: assetURL, to: held)
+        let early = try engineB.synchronize()
+        guard early.deferred >= 1,
+              capsuleCloudSyncSmokeRecordIsAbsent(image.id, in: storeB) else {
+            return "entry ahead of its media file is deferred"
+        }
+        try fileManager.moveItem(at: held, to: assetURL)
+        let late = try engineB.synchronize()
+        guard late.downloaded == 1,
+              (try? storeB.record(id: image.id)) != nil else {
+            return "deferred media applies once the file arrives"
+        }
+
+        // The confirmation is remembered across restarts.
+        let configDirectory = root.appendingPathComponent("a/capsule-sync")
+        let controller = CapsuleCloudSyncController(
+            contentStore: storeA,
+            localRootURL: localA,
+            configurationDirectoryURL: configDirectory,
+            requireUbiquitousRoot: true
+        )
+        guard case .failure(CapsuleCloudSyncError.notCloudManaged)? =
+                capsuleCloudSyncSmokeConfigure(controller, cloudRoot, false) else {
+            return "controller asks before using a plain folder"
+        }
+        guard case .success? =
+                capsuleCloudSyncSmokeConfigure(controller, cloudRoot, true) else {
+            return "controller accepts a confirmed plain folder"
+        }
+        let restarted = CapsuleCloudSyncController(
+            contentStore: storeA,
+            localRootURL: localA,
+            configurationDirectoryURL: configDirectory,
+            requireUbiquitousRoot: true
+        )
+        restarted.start()
+        let deadline = Date().addingTimeInterval(15)
+        while Date() < deadline,
+              !restarted.status.isConfigured
+                || restarted.status.phase == .syncing
+                || restarted.status.phase == .idle {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        }
+        guard restarted.status.isConfigured,
+              restarted.status.phase == .synced else {
+            return "confirmed plain folder restores after restart (\(restarted.status.phase.rawValue): \(restarted.status.message))"
+        }
+    } catch {
+        return "plain folder: \(error.localizedDescription)"
+    }
+    return nil
+}
+
+private func capsuleCloudSyncSmokeConfigure(
+    _ controller: CapsuleCloudSyncController,
+    _ folder: URL,
+    _ allowPlainFolder: Bool
+) -> Result<Void, Error>? {
+    var outcome: Result<Void, Error>?
+    controller.configure(
+        folderURL: folder,
+        allowPlainFolder: allowPlainFolder
+    ) { outcome = $0 }
+    let deadline = Date().addingTimeInterval(15)
+    while outcome == nil, Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    }
+    return outcome
 }
 
 private final class CapsuleCloudSyncSmokeClock {
