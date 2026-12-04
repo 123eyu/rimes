@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 
 func runCapsuleCloudSyncSmokeTest() -> Bool {
-    print("== RIMES Capsule iCloud sync smoke ==")
+    print("== RIMES Capsule cloud-folder sync smoke ==")
 
     let fileManager = FileManager.default
     let fixtureRoot = fileManager.temporaryDirectory.appendingPathComponent(
@@ -25,11 +25,30 @@ func runCapsuleCloudSyncSmokeTest() -> Bool {
         "capsule",
         isDirectory: true
     )
-    let cloudRoot = fixtureRoot.appendingPathComponent(
+    // RIMES_CAPSULE_SYNC_SMOKE_CLOUD_PARENT points the shared folder at a
+    // real cloud-drive folder (iCloud Drive, Google Drive, Dropbox, …), so
+    // the same two-device scenarios run through that provider's File
+    // Provider and its folder must pass the production root check.
+    let realCloudParent = ProcessInfo.processInfo
+        .environment["RIMES_CAPSULE_SYNC_SMOKE_CLOUD_PARENT"]
+        .map { URL(fileURLWithPath: $0, isDirectory: true) }
+    let cloudRoot = realCloudParent.map {
+        $0.appendingPathComponent(
+            "rimes-capsule-sync-smoke-\(UUID().uuidString)",
+            isDirectory: true
+        )
+    } ?? fixtureRoot.appendingPathComponent(
         "fake-icloud",
         isDirectory: true
     )
-    defer { try? fileManager.removeItem(at: fixtureRoot) }
+    defer {
+        try? fileManager.removeItem(at: fixtureRoot)
+        if realCloudParent != nil,
+           ProcessInfo.processInfo
+            .environment["RIMES_CAPSULE_SYNC_SMOKE_KEEP_CLOUD"] == nil {
+            try? fileManager.removeItem(at: cloudRoot)
+        }
+    }
 
     let baseDate = Date(timeIntervalSince1970: 1_788_200_000)
     let clockA = CapsuleCloudSyncSmokeClock(baseDate)
@@ -49,6 +68,14 @@ func runCapsuleCloudSyncSmokeTest() -> Bool {
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
+        if realCloudParent != nil {
+            _ = try CapsuleCloudSyncRootValidator.validate(
+                cloudRoot,
+                localCapsuleRoot: localARoot,
+                requireUbiquitous: true
+            )
+            print("real cloud folder accepted: \(cloudRoot.path)")
+        }
         try capsuleCloudSyncSmokeMakeEmpty(storeA)
         try capsuleCloudSyncSmokeMakeEmpty(storeB)
 
@@ -1436,7 +1463,7 @@ func runCapsuleCloudSyncSmokeTest() -> Bool {
         )
     }
 
-    print("Capsule iCloud sync smoke: OK")
+    print("Capsule cloud-folder sync smoke: OK")
     return true
 }
 

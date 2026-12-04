@@ -37,7 +37,7 @@ struct CapsuleCloudSyncStatus: Equatable {
         phase: .unconfigured,
         configured: false,
         folderName: nil,
-        message: "iCloud 未设置",
+        message: "云端同步未设置",
         lastSyncedAt: nil,
         conflictCount: 0,
         deferredCount: 0
@@ -64,19 +64,19 @@ enum CapsuleCloudSyncError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case let .invalidRoot(message):
-            return "iCloud 同步目录无效：\(message)"
+            return "云端同步文件夹无效：\(message)"
         case let .unavailable(message):
-            return "iCloud Drive 不可用：\(message)"
+            return "云端文件夹不可用：\(message)"
         case let .mediaUnavailable(message):
             return "媒体文件暂不可用：\(message)"
         case let .unsafeItem(path):
-            return "iCloud 同步发现不安全文件：\(path)"
+            return "云端同步发现不安全文件：\(path)"
         case let .malformedDocument(path):
-            return "iCloud Capsule 文档格式无效：\(path)"
+            return "云端 Capsule 文档格式无效：\(path)"
         case let .conflict(message):
-            return "iCloud 同步期间内容又发生变化：\(message)"
+            return "云端同步期间内容又发生变化：\(message)"
         case let .fileOperation(message):
-            return "iCloud 同步文件操作失败：\(message)"
+            return "云端同步文件操作失败：\(message)"
         }
     }
 }
@@ -214,6 +214,26 @@ private struct CapsuleCloudLayout {
     }
 }
 
+/// Folder-sync clients whose folders the root validator accepts: macOS
+/// marks iCloud Drive and every File Provider client (the folders under
+/// ~/Library/CloudStorage) as ubiquitous. Plain mirrored folders are not.
+enum CapsuleCloudProviders {
+    static let commercial = [
+        "iCloud Drive", "Google Drive", "Dropbox", "OneDrive", "Box",
+    ]
+    static let selfHosted = ["Nextcloud", "Synology Drive", "Seafile（SeaDrive）"]
+
+    static let requirement =
+        "请选择由 macOS 管理的云盘文件夹（iCloud Drive，或位于“位置”边栏、~/Library/CloudStorage 下的云盘），普通镜像文件夹（如 Syncthing）暂不支持。"
+
+    static var summary: String {
+        "商用云盘：\(commercial.joined(separator: "、"))\n"
+            + "自建服务：\(selfHosted.joined(separator: "、"))（需在客户端启用 macOS 文件提供程序／虚拟文件模式）"
+    }
+
+    static let panelTitle = "选择 Capsule 云端同步文件夹"
+}
+
 enum CapsuleCloudSyncRootValidator {
     static func validate(
         _ candidate: URL,
@@ -256,7 +276,7 @@ enum CapsuleCloudSyncRootValidator {
         ].map { $0.standardizedFileURL.resolvingSymlinksInPath() }
         guard !disallowed.contains(where: { $0.path == resolved.path }) else {
             throw CapsuleCloudSyncError.invalidRoot(
-                "请选择 iCloud Drive 内专门用于 Capsule 的子文件夹"
+                "请在云盘文件夹内新建一个专门用于 Capsule 的子文件夹"
             )
         }
         guard fileManager.isWritableFile(atPath: resolved.path) else {
@@ -279,7 +299,7 @@ enum CapsuleCloudSyncRootValidator {
                   values.isSymbolicLink != true,
                   values.isUbiquitousItem == true else {
                 throw CapsuleCloudSyncError.invalidRoot(
-                    "该文件夹未被 macOS 标记为 iCloud Drive 项目"
+                    "该文件夹不在 macOS 识别的云盘中。\(CapsuleCloudProviders.requirement)"
                 )
             }
         }
@@ -410,7 +430,7 @@ private enum CapsuleCloudIO {
         }
         guard let result else {
             throw CapsuleCloudSyncError.fileOperation(
-                "iCloud 协调读取没有返回结果"
+                "云端协调读取没有返回结果"
             )
         }
         return try result.get()
@@ -2207,13 +2227,13 @@ private final class CapsuleCloudSyncConfigurationStore {
             )
         } catch {
             throw CapsuleCloudSyncError.fileOperation(
-                "本机 iCloud 同步配置损坏"
+                "本机云端同步配置损坏"
             )
         }
         guard configuration.version == 1,
               configuration.enabled else {
             throw CapsuleCloudSyncError.fileOperation(
-                "本机 iCloud 同步配置版本不兼容"
+                "本机云端同步配置版本不兼容"
             )
         }
         return configuration
@@ -2233,7 +2253,7 @@ private final class CapsuleCloudSyncConfigurationStore {
             )
         } catch {
             throw CapsuleCloudSyncError.fileOperation(
-                "无法保存 iCloud 文件夹书签"
+                "无法保存云端文件夹书签"
             )
         }
         let configuration = CapsuleCloudSyncConfiguration(

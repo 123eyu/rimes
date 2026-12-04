@@ -33,9 +33,11 @@ macOS 数据位于 `~/Library/RIMES/`：
 
 密码复制使用敏感剪贴板标记，不进入临时历史，也不会自动投递。笔记迁移为密码先完成加密写入，再按原修订处理来源，不能覆盖并发修改。密钥、密码与口令不进入普通日志、仓库或同步镜像。
 
-## 可选 iCloud 同步
+## 可选云端文件夹同步
 
 本机目录始终是权威副本。用户显式选择同步目录后，[同步控制器](../../Sources/RimeBuffer/CapsuleCloudSync.swift)逐条处理可同步内容、媒体摘要、修订、删除标记和冲突，不移动或直接镜像整个用户目录。
+
+同步目录必须是 macOS 标记为云端项目的文件夹：iCloud Drive，或经 File Provider 挂在 `~/Library/CloudStorage` 下的客户端（Google Drive、Dropbox、OneDrive、Box，以及启用文件提供程序/虚拟文件模式的 Nextcloud、Synology Drive、Seafile）。普通镜像文件夹（如 Syncthing）会被拒绝。支持列表见 `CapsuleCloudProviders`。
 
 密码、主密钥与只在当前设备有效的路径不作为可移植内容同步。关闭同步停止后续自动任务，不删除两端数据。缺失、损坏或冲突的远端内容不能直接覆盖本机有效记录。
 

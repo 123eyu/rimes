@@ -42,7 +42,7 @@ One input method covers everyday translation, generation, and polishing, without
 | Buffer | `⌘⇧B` | Text before it is committed | Switch to XSIME, then capture and deliver in chunks | — | After you switch away, only the system clipboard is used, not IMK |
 | Capsule bar | `⌘⇧C` | Recent copies; notes, images, PDFs, skills, passwords | Click to select, double-click or Return to paste. `⌘S` saves | This Mac only | Paste needs Accessibility; otherwise it only reaches the clipboard |
 | Mailbox | `⌘⇧M` | AI conversations, notes, items waiting for review | New conversation; the first Return starts generation | The model is bound to that conversation | CLIs use their default model |
-| Capsule manager | Gear or brush | Five kinds of items, with preview and copy | Four chords reveal a password, for at most 15 seconds | Optional iCloud; passwords and keys stay on this Mac | The passphrase is stored only as a local digest |
+| Capsule manager | Gear or brush | Five kinds of items, with preview and copy | Four chords reveal a password, for at most 15 seconds | Optional cloud-folder sync (iCloud, Google Drive, …); passwords and keys stay on this Mac | The passphrase is stored only as a local digest |
 | Settings | `⌘⇧S` | Shortcuts, status, sync, and security | Opens only while XSIME is the current input method | — | Does not embed the Mailbox or Capsule windows |
 
 Live translation, AI generation, and stream input are buffer plug-ins. Chording is a built-in extension. Versions and IDs are in the lists below.
