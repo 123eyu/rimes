@@ -43,6 +43,12 @@ public final class RimesInputMethodService extends InputMethodService {
     private final BufferSession buffer=new BufferSession();
     private final InputEpoch epoch=new InputEpoch();
     private final Handler main=new Handler(Looper.getMainLooper());
+    // Engine work normally finishes within a frame. Controls only look busy when it does not,
+    // so each key no longer blinks the toolbar and an accented Return key off and on (#322).
+    // Handlers still refuse to act while pending!=0; this changes appearance only.
+    private static final long BUSY_APPEARANCE_DELAY_MS=150;
+    private boolean busyAppearance;
+    private final Runnable showBusyAppearance=() -> { if(!this.destroyed && this.pending!=0) { busyAppearance=true; render(); } };
     private final ArrayDeque<Integer> expectedSelections=new ArrayDeque<>();
     private InputConnection target;
     private SharedPreferences preferences;
@@ -431,7 +437,8 @@ public final class RimesInputMethodService extends InputMethodService {
         if(!ownsTarget()) { endTarget(); return; }
         if(!policyChange && !retained.isEmpty()) { notice(R.string.delivery_pending); return; }
         InputEpoch.Ticket ticket=epoch.issue(); InputConnection connection=target;
-        pending++; render();
+        if(pending++==0) main.postDelayed(showBusyAppearance,BUSY_APPEARANCE_DELAY_MS);
+        render();
         EngineWorker.QUEUE.execute(() -> {
             // Revocation also cancels queued engine work, before it could learn an old selection.
             if(!epoch.current(ticket)) return;
@@ -955,7 +962,7 @@ public final class RimesInputMethodService extends InputMethodService {
         }
     };
     private boolean returnSelected() {
-        if(snapshot.composing() || pending!=0) return false;
+        if(snapshot.composing() || busyVisible()) return false;
         if(buffer.isEnabled()) return activePlugin==null?buffer.blockCount()>0:pluginSession.snapshot(buffer).status==PluginSession.Status.READY;
         EditorInfo info=getCurrentInputEditorInfo();
         if(info==null || (info.imeOptions&EditorInfo.IME_FLAG_NO_ENTER_ACTION)!=0) return false;
@@ -1109,9 +1116,11 @@ public final class RimesInputMethodService extends InputMethodService {
         AssistantSettings.Preset preset=assistants==null?null:assistants.snapshot().preset(id); if(preset!=null) return preset.placeholder.isEmpty()?"写下内容，再点执行":preset.placeholder;
         switch(id) { case "translate":return "输入要翻译的文字";case "ask":return "问点什么";case "polish":return "写下要润色的文字";case "poem":return "写下主题或要藏的字";case "art":return "写下要画的东西";default:throw new IllegalArgumentException("Unknown plugin"); }
     }
-    private boolean canSelectPlugin() {
-        return ownsTarget() && buffer.isPermitted() && pending==0 && !snapshot.composing() && retained.isEmpty() && !chords.isChordActive();
+    private boolean canSelectPlugin() { return pending==0 && pluginSelectableWhenIdle(); }
+    private boolean pluginSelectableWhenIdle() {
+        return ownsTarget() && buffer.isPermitted() && !snapshot.composing() && retained.isEmpty() && !chords.isChordActive();
     }
+    private boolean busyVisible() { return pending!=0 && busyAppearance; }
     private void selectPlugin(String id) {
         pluginName(id);
         if(!canSelectPlugin() || !pluginInstalled(id)) return;
@@ -1281,6 +1290,7 @@ public final class RimesInputMethodService extends InputMethodService {
         else page(forward);
     }
     private void render() {
+        if(pending==0) { busyAppearance=false; main.removeCallbacks(showBusyAppearance); }
         if(keyboard==null) return;
         if(matrixExpanded && (!snapshot.composing() || !snapshot.raw.equals(matrixAnchor.raw) || punctuationOpen || !chordPreview.isEmpty() || heldPreview!=null)) closeCandidateMatrix();
         scheduleTranslation();
@@ -1292,7 +1302,7 @@ public final class RimesInputMethodService extends InputMethodService {
         KeyboardPetButton.render(themeButton,theme,appearanceOpen);
 
         bufferButton.setContentDescription(getString(buffer.isEnabled()?R.string.buffer_on:R.string.buffer_off)); bufferButton.setSelected(buffer.isEnabled());
-        bufferButton.setEnabled(buffer.isPermitted() && pending==0 && !snapshot.composing() && retained.isEmpty() && !chords.isChordActive());
+        bufferButton.setEnabled(buffer.isPermitted() && !busyVisible() && !snapshot.composing() && retained.isEmpty() && !chords.isChordActive());
         String status=failed?getString(R.string.engine_failed):!ready?getString(R.string.engine_loading):"";
         if(!retained.isEmpty()) status=getString(R.string.delivery_pending);
         setText(preedit,status); preedit.setTextColor(palette.accentText); preedit.setVisibility(!directOnly && !status.isEmpty()?View.VISIBLE:View.GONE);
@@ -1302,17 +1312,17 @@ public final class RimesInputMethodService extends InputMethodService {
         candidateRow.setVisibility(View.VISIBLE);
         boolean idle=!snapshot.composing() && snapshot.candidates.isEmpty() && heldPreview==null && chordPreview.isEmpty() && !chords.isChordActive() && !punctuationOpen;
         pluginShortcuts.setVisibility(idle && !privateField && !directOnly?View.VISIBLE:View.GONE);
-        pluginShortcuts.render(theme,buffer.isEnabled()?activePlugin:null,canSelectPlugin(),this::pluginInstalled);
+        pluginShortcuts.render(theme,buffer.isEnabled()?activePlugin:null,!busyVisible() && pluginSelectableWhenIdle(),this::pluginInstalled);
         candidateScroll.setVisibility(!matrixExpanded && heldPreview==null && !idle?View.VISIBLE:View.GONE); chordReadout.setVisibility(heldPreview==null?View.GONE:View.VISIBLE);
         chordReadout.render(heldPreview,theme,landscape());
         candidateMatrix.setVisibility(matrixExpanded?View.VISIBLE:View.GONE);
-        candidateMatrix.update(matrixItems,theme,pending==0);
+        candidateMatrix.update(matrixItems,theme,!busyVisible());
         int candidateHeight=dp(matrixExpanded?(landscape()?68:104):32);
         if(candidateRow.getLayoutParams().height!=candidateHeight) { candidateRow.getLayoutParams().height=candidateHeight; candidateRow.requestLayout(); }
         expandCandidates.setVisibility(snapshot.composing() && !snapshot.candidates.isEmpty() && !punctuationOpen && chordPreview.isEmpty() && heldPreview==null?View.VISIBLE:View.GONE);
         expandCandidates.setText(matrixExpanded?"⌄":"⌃");
         expandCandidates.setContentDescription(matrixExpanded?"收起候选":"展开候选");
-        expandCandidates.setEnabled(pending==0);
+        expandCandidates.setEnabled(!busyVisible());
         boolean marks=punctuationOpen;
         int count=directOnly?0:!chordPreview.isEmpty()?1:marks?PunctuationLayout.STRIP.size():snapshot.candidates.size();
         for(int i=0;i<candidates.size();i++) {
@@ -1325,14 +1335,14 @@ public final class RimesInputMethodService extends InputMethodService {
                 item.setContentDescription(marks?value:"候选"+(i+1)+" "+value+(comment.isEmpty()?"":" "+comment));
             }
             item.setSelected(spaceCandidate==i && spaceTarget==target && snapshot.raw.equals(spaceRaw));
-            item.setEnabled(exists && pending==0 && chordPreview.isEmpty());
+            item.setEnabled(exists && !busyVisible() && chordPreview.isEmpty());
         }
         if(renderedPage!=snapshot.pageStart || !renderedRaw.equals(snapshot.raw)) {
             candidateScroll.scrollTo(0,0); renderedPage=snapshot.pageStart; renderedRaw=snapshot.raw;
         }
         previous.setVisibility(matrixExpanded || idle || marks && !spellingOpen || directOnly || heldPreview!=null || !spellingOpen && snapshot.pageStart==0?View.GONE:View.VISIBLE); next.setVisibility(matrixExpanded || idle || marks && !spellingOpen || directOnly || heldPreview!=null?View.GONE:View.VISIBLE);
-        previous.setEnabled(pending==0 && (spellingOpen?spellingPage>0:snapshot.pageStart>0));
-        next.setEnabled(pending==0 && (spellingOpen?spellingPage+9<spellingChoices.size():!snapshot.lastPage));
+        previous.setEnabled(!busyVisible() && (spellingOpen?spellingPage>0:snapshot.pageStart>0));
+        next.setEnabled(!busyVisible() && (spellingOpen?spellingPage+9<spellingChoices.size():!snapshot.lastPage));
         bufferRow.setVisibility(buffer.isEnabled()?View.VISIBLE:View.GONE);
         boolean plugin=buffer.isEnabled() && activePlugin!=null;
         if(plugin!=renderedPluginMode) {
@@ -1357,14 +1367,14 @@ public final class RimesInputMethodService extends InputMethodService {
         if(metrics.getTag()==null || !metrics.getTag().equals(palette.ink)) { android.graphics.drawable.GradientDrawable output=new android.graphics.drawable.GradientDrawable(); output.setColor((palette.ink&0xffffff)|0x10000000); output.setCornerRadius(dp(7)); metrics.setBackground(output); metrics.setTag(palette.ink); }
         spellingRow.setVisibility(spellingOpen?View.VISIBLE:View.GONE);
         for(int i=0;i<9;i++) { KeyButton key=spellingButtons.get(i); boolean exists=spellingPage+i<spellingChoices.size(); key.setVisibility(exists?View.VISIBLE:View.GONE);
-            if(exists) { String value=spellingChoices.get(spellingPage+i); setText(key,value); key.setContentDescription("拼音 "+value); } key.setEnabled(exists && pending==0); }
+            if(exists) { String value=spellingChoices.get(spellingPage+i); setText(key,value); key.setContentDescription("拼音 "+value); } key.setEnabled(exists && !busyVisible()); }
         PluginSession.Status pluginState=pluginSession.snapshot(buffer).status;
         pluginRunButton.setVisibility(plugin && (!"translate".equals(activePlugin) || pluginState==PluginSession.Status.RUNNING || pluginState==PluginSession.Status.ERROR)?View.VISIBLE:View.GONE);
         pluginRunButton.setContentDescription(pluginState==PluginSession.Status.RUNNING?"取消执行":"translate".equals(activePlugin)?"重试翻译":"执行"+pluginName(activePlugin));
         pluginRunButton.icon(pluginState==PluginSession.Status.RUNNING?KeyboardIcon.STOP:KeyboardIcon.PLAY);
-        pluginRunButton.setEnabled(plugin && pluginAllowed() && pending==0 && !snapshot.composing() && !chords.isChordActive() && buffer.blockCount()>0);
+        pluginRunButton.setEnabled(plugin && pluginAllowed() && !busyVisible() && !snapshot.composing() && !chords.isChordActive() && buffer.blockCount()>0);
         pluginButton.setSelected(plugin);
-        insertNext.setEnabled(pending==0 && !snapshot.composing() && buffer.blockCount()>0 && !chords.isChordActive() && (!plugin || pluginState==PluginSession.Status.READY));
+        insertNext.setEnabled(!busyVisible() && !snapshot.composing() && buffer.blockCount()>0 && !chords.isChordActive() && (!plugin || pluginState==PluginSession.Status.READY));
         retryButton.setVisibility(failed || !retained.isEmpty()?View.VISIBLE:View.GONE);
         boolean chord=chordVisible();
         float width=(keyboard.getWidth()>0?keyboard.getWidth():getResources().getDisplayMetrics().widthPixels)-keyboard.getPaddingLeft()-keyboard.getPaddingRight();
