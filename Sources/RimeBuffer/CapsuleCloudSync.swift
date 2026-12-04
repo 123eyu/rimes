@@ -104,6 +104,8 @@ private struct CapsuleCloudEntryState: Codable, Equatable {
     var tombstoneRevision: String?
     var localAssetFingerprint: String? = nil
     var localAssetPathHash: String? = nil
+    /// Lineage stamp of the cloud version at cloudRevision, when it had one.
+    var cloudStamp: String? = nil
 }
 
 private struct CapsuleCloudDeletionConflict: Codable, Equatable {
@@ -168,6 +170,11 @@ private struct CapsuleCloudParsedDocument {
     let data: Data
     let revision: String
     let frontMatterLines: [String]
+    /// Write stamps, newest first: this version's own stamp, then those of
+    /// the versions it was written on top of. Nil for documents written
+    /// before lineage existed. Editors that keep front matter keep the
+    /// stamps, so their edits count as descendants of the stamped write.
+    let lineage: [String]?
 }
 
 private struct CapsuleCloudLoadedTombstone {
@@ -723,8 +730,43 @@ private enum CapsuleCloudDocumentCodec {
             projectName: projectName.flatMap { $0 },
             data: data,
             revision: CapsuleCloudIO.revision(data),
-            frontMatterLines: Array(lines[0...end])
+            frontMatterLines: Array(lines[0...end]),
+            lineage: header.scalar("sync_lineage").map {
+                $0.split(separator: ",").map(String.init)
+            }
         )
+    }
+
+    static let lineageDepth = 16
+
+    static func newLineageStamp() -> String {
+        String(UUID().uuidString.lowercased()
+            .replacingOccurrences(of: "-", with: "").prefix(16))
+    }
+
+    /// Replaces the document's sync_lineage with the given ancestry.
+    static func withLineage(_ data: Data, _ lineage: [String]) throws -> Data {
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw CapsuleCloudSyncError.malformedDocument("sync_lineage")
+        }
+        var lines = text.split(
+            separator: "\n",
+            omittingEmptySubsequences: false
+        ).map(String.init)
+        guard lines.first == "---",
+              var end = lines.dropFirst().firstIndex(of: "---") else {
+            throw CapsuleCloudSyncError.malformedDocument("sync_lineage")
+        }
+        for index in stride(from: end - 1, to: 0, by: -1)
+            where frontMatterKey(lines[index]) == "sync_lineage" {
+            lines.remove(at: index)
+            end -= 1
+        }
+        lines.insert(
+            "sync_lineage: \(encodeScalar(lineage.joined(separator: ",")))",
+            at: end
+        )
+        return Data(lines.joined(separator: "\n").utf8)
     }
 
     static func cloudData(
@@ -821,7 +863,7 @@ private enum CapsuleCloudDocumentCodec {
         let comparable: [String] = lines.enumerated().compactMap {
             index, line -> String? in
             if index > 0, index < end,
-               frontMatterKey(line) == "updated_at" {
+               ["updated_at", "sync_lineage"].contains(frontMatterKey(line)) {
                 return nil
             }
             return line
@@ -1374,6 +1416,19 @@ final class CapsuleCloudSyncEngine {
                         deferredIDs.insert(id)
                         continue
                     }
+                    if let lineage = cloud.lineage,
+                       let seen = baseline?.cloudStamp,
+                       !lineage.contains(seen) {
+                        // The writer never saw the version this device last
+                        // synchronized; keep that version as a conflict.
+                        try archiveLocalConflict(
+                            local,
+                            id: id,
+                            origin: "local-overwritten-unseen",
+                            assetObservation: assetObservation
+                        )
+                        conflicts += 1
+                    }
                     let applied = try download(
                         cloud,
                         replacing: local
@@ -1407,6 +1462,13 @@ final class CapsuleCloudSyncEngine {
                 entry.localAssetFingerprint = nil
                 entry.localAssetPathHash = nil
             }
+            state.entries[key] = entry
+        }
+        for (id, cloud) in cloudDocuments {
+            let key = id.uuidString.lowercased()
+            guard var entry = state.entries[key],
+                  entry.cloudRevision == cloud.revision else { continue }
+            entry.cloudStamp = cloud.lineage?.first
             state.entries[key] = entry
         }
         try writeState(state)
@@ -1758,12 +1820,25 @@ final class CapsuleCloudSyncEngine {
                 throw error
             }
         }
+        // Record which cloud version this write descends from, so a device
+        // whose last-seen version is missing from the chain can tell it was
+        // overwritten unseen (providers such as Google Drive keep the last
+        // writer without leaving a conflict copy).
+        let lineage = Array(
+            ([CapsuleCloudDocumentCodec.newLineageStamp()]
+                + (cloud?.lineage ?? []))
+                .prefix(CapsuleCloudDocumentCodec.lineageDepth)
+        )
+        let stamped = try CapsuleCloudDocumentCodec.parse(
+            CapsuleCloudDocumentCodec.withLineage(payload.data, lineage),
+            fileURL: cloudLayout.entryURL(id: local.record.summary.id)
+        )
         try CapsuleCloudIO.coordinatedWrite(
-            payload.data,
+            stamped.data,
             to: cloudLayout.entryURL(id: local.record.summary.id),
             expectedRevision: cloud?.revision
         )
-        return payload
+        return stamped
     }
 
     private func download(

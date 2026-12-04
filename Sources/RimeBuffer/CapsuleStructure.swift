@@ -282,7 +282,7 @@ struct CapsuleFrontMatter: Equatable {
     /// field.
     static let reservedKeys: Set<String> = [
         "capsule", "version", "id", "title", "updated_at", "summary",
-        "sync_asset", "sync_project",
+        "sync_asset", "sync_project", "sync_lineage",
         "capsule_note_format", "capsule_resource_type", "capsule_rich_version",
         "capsule_rich_hash", "capsule_projection_hash", "capsule_rich_asset",
     ]

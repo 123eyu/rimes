@@ -1466,6 +1466,9 @@ func runCapsuleCloudSyncSmokeTest() -> Bool {
     if let failure = capsuleCloudSyncPlainFolderScenarios() {
         return capsuleCloudSyncSmokeFail(failure)
     }
+    if let failure = capsuleCloudSyncLineageScenarios() {
+        return capsuleCloudSyncSmokeFail(failure)
+    }
 
     print("Capsule cloud-folder sync smoke: OK")
     return true
@@ -1874,4 +1877,112 @@ private func capsuleCloudSyncSmokeAssetName(in entryURL: URL) throws -> String {
 private func capsuleCloudSyncSmokeFail(_ message: String) -> Bool {
     print("FAILED: \(message)")
     return false
+}
+
+/// Providers such as Google Drive keep the last writer without a conflict
+/// copy. A device must notice when the version it last synchronized was
+/// replaced by a writer that never saw it, and keep its copy as a conflict,
+/// while ordinary later edits and external Markdown edits stay conflict-free.
+private func capsuleCloudSyncLineageScenarios() -> String? {
+    let fileManager = FileManager.default
+    let root = fileManager.temporaryDirectory.appendingPathComponent(
+        "rimes-capsule-lineage-smoke-\(UUID().uuidString)",
+        isDirectory: true
+    )
+    defer { try? fileManager.removeItem(at: root) }
+    let cloudRoot = root.appendingPathComponent("cloud", isDirectory: true)
+    let localA = root.appendingPathComponent("a/capsule", isDirectory: true)
+    let localB = root.appendingPathComponent("b/capsule", isDirectory: true)
+    let clock = CapsuleCloudSyncSmokeClock(Date(timeIntervalSince1970: 1_788_400_000))
+    let storeA = CapsuleContentStore(rootURL: localA, now: { clock.value })
+    let storeB = CapsuleContentStore(rootURL: localB, now: { clock.value })
+    func tick() { clock.value = clock.value.addingTimeInterval(5) }
+    do {
+        try fileManager.createDirectory(at: cloudRoot, withIntermediateDirectories: true)
+        try capsuleCloudSyncSmokeMakeEmpty(storeA)
+        try capsuleCloudSyncSmokeMakeEmpty(storeB)
+        let libraryID = try CapsuleCloudSyncEngine.prepareLibrary(at: cloudRoot)
+        let engineA = CapsuleCloudSyncEngine(
+            contentStore: storeA, localRootURL: localA, cloudRootURL: cloudRoot,
+            stateURL: root.appendingPathComponent("a/sync/state.json"),
+            libraryID: libraryID, now: { clock.value })
+        let engineB = CapsuleCloudSyncEngine(
+            contentStore: storeB, localRootURL: localB, cloudRootURL: cloudRoot,
+            stateURL: root.appendingPathComponent("b/sync/state.json"),
+            libraryID: libraryID, now: { clock.value })
+        let note = try storeA.put(CapsuleContentWriteRequest(
+            type: .note, title: "Lineage note", content: "v1"))
+        _ = try engineA.synchronize()
+        _ = try engineB.synchronize()
+        let entry = cloudRoot.appendingPathComponent(
+            "v1/entries/\(note.id.uuidString.lowercased()).md")
+        let conflicts = cloudRoot.appendingPathComponent(
+            "v1/conflicts/\(note.id.uuidString.lowercased())")
+        func conflictNames() -> [String] {
+            ((try? fileManager.contentsOfDirectory(atPath: conflicts.path)) ?? []).sorted()
+        }
+        func edit(_ store: CapsuleContentStore, _ content: String) throws {
+            tick()
+            _ = try store.put(CapsuleContentWriteRequest(
+                id: note.id, type: .note, title: "Lineage note", content: content))
+        }
+        guard String(decoding: try Data(contentsOf: entry), as: UTF8.self)
+                .contains("sync_lineage: ") else {
+            return "uploaded entries carry sync_lineage"
+        }
+
+        // Ordinary sequence: B edits after seeing A's version.
+        try edit(storeB, "v2 from B")
+        _ = try engineB.synchronize()
+        let sequential = try engineA.synchronize()
+        guard sequential.downloaded == 1, conflictNames().isEmpty,
+              try storeA.record(id: note.id).content == "v2 from B" else {
+            return "sequential edit stays conflict-free"
+        }
+
+        // External Markdown edit that keeps the front matter.
+        let external = String(decoding: try Data(contentsOf: entry), as: UTF8.self)
+            .replacingOccurrences(of: "v2 from B", with: "v3 edited in Obsidian")
+        try Data(external.utf8).write(to: entry)
+        let externalSync = try engineA.synchronize()
+        _ = try engineB.synchronize()
+        guard externalSync.downloaded == 1, conflictNames().isEmpty,
+              try storeA.record(id: note.id).content == "v3 edited in Obsidian" else {
+            return "external Markdown edit stays conflict-free"
+        }
+
+        // Provider race: B writes on top of v3 without seeing A's v4, and the
+        // provider keeps B's later write.
+        try edit(storeB, "v4 from B, blind")
+        _ = try engineB.synchronize()
+        let blindWrite = try Data(contentsOf: entry)
+        try edit(storeA, "v4 from A")
+        let beforeA = try engineA.synchronize()
+        guard beforeA.conflicts >= 1 else {
+            // A sees B's write and keeps its own as an ordinary conflict.
+            return "control: A observes B's write"
+        }
+        // Reset and replay the race in the order the provider applied it.
+        let names = conflictNames()
+        for name in names {
+            try fileManager.removeItem(at: conflicts.appendingPathComponent(name))
+        }
+        try edit(storeA, "v5 from A")
+        let uploadA = try engineA.synchronize()
+        guard uploadA.uploaded == 1 else { return "A uploads v5" }
+        try blindWrite.write(to: entry)
+        let raced = try engineA.synchronize()
+        let retained = conflictNames()
+        guard raced.downloaded == 1,
+              retained.contains(where: { $0.contains("local-overwritten-unseen") }),
+              try storeA.record(id: note.id).content == "v4 from B, blind",
+              let copy = retained.first(where: { $0.contains("local-overwritten-unseen") }),
+              String(decoding: try Data(contentsOf: conflicts.appendingPathComponent(copy)),
+                     as: UTF8.self).contains("v5 from A") else {
+            return "blind overwrite keeps the overwritten version as a conflict (\(retained))"
+        }
+    } catch {
+        return "lineage: \(error.localizedDescription)"
+    }
+    return nil
 }

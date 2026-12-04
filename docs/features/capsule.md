@@ -37,7 +37,9 @@ macOS 数据位于 `~/Library/RIMES/`：
 
 本机目录始终是权威副本。用户显式选择同步目录后，[同步控制器](../../Sources/RimeBuffer/CapsuleCloudSync.swift)逐条处理可同步内容、媒体摘要、修订、删除标记和冲突，不移动或直接镜像整个用户目录。
 
-同步目录必须是 macOS 标记为云端项目的文件夹：iCloud Drive，或经 File Provider 挂在 `~/Library/CloudStorage` 下的客户端（Google Drive、Dropbox、OneDrive、Box，以及启用文件提供程序/虚拟文件模式的 Nextcloud、Synology Drive、Seafile）。Syncthing、坚果云、Resilio Sync 等工具镜像的普通文件夹也可使用，但 macOS 无法识别，选择时需用户确认，确认结果保存在本机同步配置中。同步工具留下的重命名冲突副本（如 `<id>.sync-conflict-….md`）移入 `conflicts/` 保留并计数，不中断同步；条目先于媒体文件到达时按待下载处理。支持列表见 `CapsuleCloudProviders`。
+同步目录必须是 macOS 标记为云端项目的文件夹：iCloud Drive，或经 File Provider 挂在 `~/Library/CloudStorage` 下的客户端（Google Drive、Dropbox、OneDrive、Box，以及启用文件提供程序/虚拟文件模式的 Nextcloud、Synology Drive、Seafile）。Syncthing、坚果云、Resilio Sync 等工具镜像的普通文件夹也可使用，但 macOS 无法识别，选择时需用户确认，确认结果保存在本机同步配置中。同步工具留下的重命名冲突副本（如 `<id>.sync-conflict-….md`）移入 `conflicts/` 保留并计数，不中断同步；条目先于媒体文件到达时按待下载处理。
+
+每次上传在条目 front matter 写入 `sync_lineage`：本次写入的随机标记加上所基于版本的标记。Google Drive 等服务在并发写入时只保留最后写入者，不留冲突副本；设备收到的新版本若不含它上次同步版本的标记，说明对方没看到那一版，本机副本以 `local-overwritten-unseen` 存入 `conflicts/` 后再应用新版本。保留 front matter 的外部编辑（如 Obsidian）沿用原标记，不算冲突；没有该字段的旧条目保持原有行为。支持列表见 `CapsuleCloudProviders`。
 
 密码、主密钥与只在当前设备有效的路径不作为可移植内容同步。关闭同步停止后续自动任务，不删除两端数据。缺失、损坏或冲突的远端内容不能直接覆盖本机有效记录。
 
