@@ -1486,14 +1486,14 @@ final class CapsulePaneViewController: NSViewController,
     private var libraryLayout: [NSLayoutConstraint] = []
     private var detailLayout: [NSLayoutConstraint] = []
     private(set) var isCompactDetail = false
-    private let syncStatusLabel = NSTextField(labelWithString: "iCloud 未设置")
+    private let syncStatusLabel = NSTextField(labelWithString: "云端同步未设置")
     private let syncNowButton = RimePointingHandButton(
         title: "立即同步",
         target: nil,
         action: nil
     )
     private let syncManageButton = RimePointingHandButton(
-        title: "iCloud…",
+        title: "云端同步…",
         target: nil,
         action: nil
     )
@@ -1635,7 +1635,7 @@ final class CapsulePaneViewController: NSViewController,
             .defaultLow,
             for: .horizontal
         )
-        syncStatusLabel.setAccessibilityLabel("Capsule iCloud 同步状态")
+        syncStatusLabel.setAccessibilityLabel("Capsule 云端同步状态")
 
         for button in [syncNowButton, syncManageButton] {
             button.bezelStyle = .inline
@@ -1650,7 +1650,7 @@ final class CapsulePaneViewController: NSViewController,
         syncNowButton.setAccessibilityLabel("立即同步 Capsule")
         syncManageButton.target = self
         syncManageButton.action = #selector(manageCloudSync)
-        syncManageButton.setAccessibilityLabel("管理 Capsule iCloud 同步")
+        syncManageButton.setAccessibilityLabel("管理 Capsule 云端同步")
 
         pluginsButton.bezelStyle = .inline
         pluginsButton.font = MailboxTerminalTypography.font(
@@ -1923,7 +1923,7 @@ final class CapsulePaneViewController: NSViewController,
 
     override func viewDidLayout() {
         super.viewDidLayout()
-        // Keep the two explicit iCloud actions reachable on compact surfaces.
+        // Keep the two explicit cloud-sync actions reachable on compact surfaces.
         // The status remains available as their tooltip and returns as soon as
         // enough width is available.
         let hidesInlineSyncStatus = view.bounds.width < 760
@@ -2218,31 +2218,31 @@ final class CapsulePaneViewController: NSViewController,
         syncManageButton.isHidden = isCompactDetail
         switch status.phase {
         case .unconfigured:
-            syncStatusLabel.stringValue = "iCloud 未设置"
+            syncStatusLabel.stringValue = "云端同步未设置"
         case .unavailable:
-            syncStatusLabel.stringValue = "iCloud Drive 不可用"
+            syncStatusLabel.stringValue = "云端文件夹不可用"
         case .idle:
-            syncStatusLabel.stringValue = "iCloud 等待同步"
+            syncStatusLabel.stringValue = "云端等待同步"
         case .syncing:
-            syncStatusLabel.stringValue = "iCloud 正在同步"
+            syncStatusLabel.stringValue = "云端正在同步"
         case .synced:
             if status.deferredCount > 0 {
                 syncStatusLabel.stringValue =
-                    "iCloud · \(status.deferredCount) 个媒体待本机文件"
+                    "云端 · \(status.deferredCount) 个媒体待本机文件"
             } else if status.conflictCount > 0 {
-                syncStatusLabel.stringValue = "iCloud · \(status.conflictCount) 个冲突"
+                syncStatusLabel.stringValue = "云端 · \(status.conflictCount) 个冲突"
             } else if let date = status.lastSyncedAt {
                 let time = DateFormatter.localizedString(
                     from: date,
                     dateStyle: .none,
                     timeStyle: .short
                 )
-                syncStatusLabel.stringValue = "iCloud 已同步 \(time)"
+                syncStatusLabel.stringValue = "云端已同步 \(time)"
             } else {
-                syncStatusLabel.stringValue = "iCloud 已同步"
+                syncStatusLabel.stringValue = "云端已同步"
             }
         case .failed:
-            syncStatusLabel.stringValue = "iCloud 同步失败"
+            syncStatusLabel.stringValue = "云端同步失败"
         }
         let statusDetail = [status.folderName, status.message]
             .compactMap { $0 }
@@ -2272,8 +2272,8 @@ final class CapsulePaneViewController: NSViewController,
             return
         }
         let alert = NSAlert()
-        alert.messageText = "管理 Capsule iCloud 同步"
-        alert.informativeText = "关闭只会停止自动同步，不会删除本机或 iCloud Drive 中的内容。Password、Skill 路径与主密钥始终保留在本机。"
+        alert.messageText = "管理 Capsule 云端同步"
+        alert.informativeText = "关闭只会停止自动同步，不会删除本机或云端文件夹中的内容。Password、Skill 路径与主密钥始终保留在本机。"
         alert.addButton(withTitle: "更换文件夹…")
         alert.addButton(withTitle: "关闭同步")
         alert.addButton(withTitle: "取消")
@@ -2302,8 +2302,8 @@ final class CapsulePaneViewController: NSViewController,
     private func chooseCloudSyncFolder() {
         guard let cloudSyncController else { return }
         let panel = NSOpenPanel()
-        panel.title = "选择 Capsule iCloud Drive 文件夹"
-        panel.message = "请在 iCloud Drive 中新建或选择一个空文件夹。笔记（含富文本资产）、图片与文献同步；密码、Skills 路径、项目与其他本机资源不会上传。"
+        panel.title = CapsuleCloudProviders.panelTitle
+        panel.message = "支持：\(CapsuleCloudProviders.summary)\n请在云盘中新建或选择一个空文件夹。笔记（含富文本资产）、图片与文献同步；密码、Skills 路径、项目与其他本机资源不会上传。"
         panel.prompt = "使用此文件夹"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -2326,8 +2326,12 @@ final class CapsulePaneViewController: NSViewController,
         }
         let handle: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             guard response == .OK, let url = panel.url else { return }
-            cloudSyncController.configure(folderURL: url) { [weak self] result in
-                if case let .failure(error) = result {
+            CapsuleCloudFolderSetup.configure(
+                cloudSyncController,
+                folderURL: url,
+                window: self?.view.window
+            ) { [weak self] result in
+                if case let .failure(error)? = result {
                     self?.presentCloudSyncError(error)
                 }
             }
@@ -2342,7 +2346,7 @@ final class CapsulePaneViewController: NSViewController,
     private func presentCloudSyncError(_ error: Error) {
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "无法启用 iCloud 同步"
+        alert.messageText = "无法启用云端同步"
         alert.informativeText = error.localizedDescription
         alert.addButton(withTitle: "好")
         if let window = view.window {

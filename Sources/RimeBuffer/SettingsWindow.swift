@@ -3030,7 +3030,7 @@ final class SettingsWindowController: NSObject, NSTextFieldDelegate, NSWindowDel
         status: CapsuleCloudSyncStatus
     ) -> NSView {
         let choose = SettingsPointingButton(
-            title: status.isConfigured ? "更换文件夹…" : "选择 iCloud 文件夹…",
+            title: status.isConfigured ? "更换文件夹…" : "选择云端文件夹…",
             target: self,
             action: #selector(chooseCapsuleCloudFolder)
         )
@@ -3076,7 +3076,7 @@ final class SettingsWindowController: NSObject, NSTextFieldDelegate, NSWindowDel
         capsuleSyncSettingsDetailLabel?.stringValue = capsuleCloudStatusDetail(status)
         capsuleSyncSettingsChooseButton?.title = status.isConfigured
             ? "更换文件夹…"
-            : "选择 iCloud 文件夹…"
+            : "选择云端文件夹…"
         capsuleSyncSettingsSyncButton?.isHidden = !status.isConfigured
         capsuleSyncSettingsDisableButton?.isHidden = !status.isConfigured
         capsuleSyncSettingsSyncButton?.title = status.isBusy
@@ -3476,6 +3476,12 @@ final class SettingsWindowController: NSObject, NSTextFieldDelegate, NSWindowDel
         syncDetailLabel.translatesAutoresizingMaskIntoConstraints = false
         syncDetailLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 650).isActive = true
         capsuleSyncSettingsDetailLabel = syncDetailLabel
+        let syncProvidersLabel = secondaryLabel(CapsuleCloudProviders.summary)
+        syncProvidersLabel.identifier = NSUserInterfaceItemIdentifier(
+            "settings.capsule-sync-providers"
+        )
+        syncProvidersLabel.translatesAutoresizingMaskIntoConstraints = false
+        syncProvidersLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 650).isActive = true
         let syncActions = capsuleCloudActionRow(status: syncStatus)
 
         let revealPasscodeSettings = CapsuleRevealPasscodeSettingsView()
@@ -3522,14 +3528,15 @@ final class SettingsWindowController: NSObject, NSTextFieldDelegate, NSWindowDel
             spacer(12),
             revealPasscodeSettings,
             spacer(12),
-            sectionLabel("iCloud 自动同步"),
+            sectionLabel("云端自动同步"),
             settingsRow(
                 title: "同步状态",
-                detail: "配置 iCloud Drive 文件夹，并自动同步普通条目与媒体。",
-                symbolName: "icloud",
+                detail: "选择一个云盘中的文件夹，并自动同步普通条目与媒体。",
+                symbolName: "cloud",
                 control: syncBadge
             ),
             syncDetailLabel,
+            syncProvidersLabel,
             syncActions,
         ])
         page.identifier = NSUserInterfaceItemIdentifier(
@@ -5378,8 +5385,8 @@ final class SettingsWindowController: NSObject, NSTextFieldDelegate, NSWindowDel
 
     @objc private func chooseCapsuleCloudFolder() {
         let panel = NSOpenPanel()
-        panel.title = "选择 Capsule iCloud Drive 文件夹"
-        panel.message = "请在 iCloud Drive 中新建或选择一个空文件夹。普通条目和图片、PDF 会同步；密码、Skill 路径、查看口令与主密钥不会上传。"
+        panel.title = CapsuleCloudProviders.panelTitle
+        panel.message = "支持：\(CapsuleCloudProviders.summary)\n请在云盘中新建或选择一个空文件夹。普通条目和图片、PDF 会同步；密码、Skill 路径、查看口令与主密钥不会上传。"
         panel.prompt = "使用此文件夹"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -5402,16 +5409,21 @@ final class SettingsWindowController: NSObject, NSTextFieldDelegate, NSWindowDel
         }
         let handle: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             guard response == .OK, let url = panel.url else { return }
-            self?.settingsStatusLabel.stringValue = "正在配置 Capsule iCloud 同步…"
+            self?.settingsStatusLabel.stringValue = "正在配置 Capsule 云端同步…"
             self?.settingsStatusLabel.textColor = RimeUI.textMuted
-            CapsuleCloudSyncController.shared.configure(folderURL: url) {
-                [weak self] result in
+            CapsuleCloudFolderSetup.configure(
+                .shared,
+                folderURL: url,
+                window: self?.window
+            ) { [weak self] result in
                 switch result {
                 case .success:
-                    self?.settingsStatusLabel.stringValue = "已启用 Capsule iCloud 自动同步"
+                    self?.settingsStatusLabel.stringValue = "已启用 Capsule 云端自动同步"
                     self?.settingsStatusLabel.textColor = RimeUI.textMuted
                 case let .failure(error):
                     self?.presentCapsuleCloudSyncError(error)
+                case nil:
+                    self?.settingsStatusLabel.stringValue = ""
                 }
             }
         }
@@ -5433,8 +5445,8 @@ final class SettingsWindowController: NSObject, NSTextFieldDelegate, NSWindowDel
         guard CapsuleCloudSyncController.shared.status.isConfigured else { return }
         let alert = NSAlert()
         alert.alertStyle = .informational
-        alert.messageText = "停用 Capsule iCloud 自动同步？"
-        alert.informativeText = "这只会移除本机同步配置，不会删除本机或 iCloud Drive 中的内容。"
+        alert.messageText = "停用 Capsule 云端自动同步？"
+        alert.informativeText = "这只会移除本机同步配置，不会删除本机或云端文件夹中的内容。"
         alert.addButton(withTitle: "停用同步")
         alert.addButton(withTitle: "取消")
         let handle: (NSApplication.ModalResponse) -> Void = { [weak self] response in
@@ -5442,7 +5454,7 @@ final class SettingsWindowController: NSObject, NSTextFieldDelegate, NSWindowDel
             CapsuleCloudSyncController.shared.disable { [weak self] result in
                 switch result {
                 case .success:
-                    self?.settingsStatusLabel.stringValue = "已停用 Capsule iCloud 自动同步"
+                    self?.settingsStatusLabel.stringValue = "已停用 Capsule 云端自动同步"
                     self?.settingsStatusLabel.textColor = RimeUI.textMuted
                 case let .failure(error):
                     self?.presentCapsuleCloudSyncError(error)
@@ -5461,7 +5473,7 @@ final class SettingsWindowController: NSObject, NSTextFieldDelegate, NSWindowDel
         settingsStatusLabel.textColor = .systemRed
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "Capsule iCloud 同步配置失败"
+        alert.messageText = "Capsule 云端同步配置失败"
         alert.informativeText = error.localizedDescription
         alert.addButton(withTitle: "好")
         if let window {

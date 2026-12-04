@@ -40,7 +40,7 @@ Con un solo método de entrada se cubren la traducción, la generación y la rev
 | Búfer | `⌘⇧B` | Texto antes de confirmarlo | Cambia a XSIME y luego captura y entrega por bloques | — | Si cambias de método, solo se usa el portapapeles del sistema, no IMK |
 | Barra Capsule | `⌘⇧C` | Copias recientes; notas, imágenes, PDF, habilidades, contraseñas | Clic para elegir, doble clic o Retorno para pegar. `⌘S` guarda | Solo en este Mac | Pegar exige Accesibilidad; si no hay permiso, solo llega al portapapeles |
 | Mailbox | `⌘⇧M` | Conversaciones de IA, notas, envíos por revisar | Conversación nueva; el primer Retorno inicia la generación | El modelo queda ligado a esa conversación | Los CLI usan su modelo predeterminado |
-| Gestión de Capsule | Engranaje o pincel | Cinco tipos de entradas, con vista previa y copia | Cuatro acordes muestran una contraseña, como máximo 15 segundos | iCloud opcional; contraseñas y claves se quedan en este Mac | La frase de acceso solo se guarda como un resumen local |
+| Gestión de Capsule | Engranaje o pincel | Cinco tipos de entradas, con vista previa y copia | Cuatro acordes muestran una contraseña, como máximo 15 segundos | Sincronización opcional en carpeta de nube (iCloud, Google Drive…); contraseñas y claves se quedan en este Mac | La frase de acceso solo se guarda como un resumen local |
 | Ajustes | `⌘⇧S` | Atajos, estado, sincronización y seguridad | Solo se abre si XSIME es el método de entrada actual | — | No incrusta las ventanas de Mailbox ni de Capsule |
 
 La traducción en vivo, la generación con IA y la entrada en flujo son complementos del búfer. Los acordes son una extensión integrada. Las versiones y los ID están en las listas de abajo.

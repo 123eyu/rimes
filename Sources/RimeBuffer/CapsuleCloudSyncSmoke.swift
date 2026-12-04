@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 
 func runCapsuleCloudSyncSmokeTest() -> Bool {
-    print("== RIMES Capsule iCloud sync smoke ==")
+    print("== RIMES Capsule cloud-folder sync smoke ==")
 
     let fileManager = FileManager.default
     let fixtureRoot = fileManager.temporaryDirectory.appendingPathComponent(
@@ -25,11 +25,30 @@ func runCapsuleCloudSyncSmokeTest() -> Bool {
         "capsule",
         isDirectory: true
     )
-    let cloudRoot = fixtureRoot.appendingPathComponent(
+    // RIMES_CAPSULE_SYNC_SMOKE_CLOUD_PARENT points the shared folder at a
+    // real cloud-drive folder (iCloud Drive, Google Drive, Dropbox, …), so
+    // the same two-device scenarios run through that provider's File
+    // Provider and its folder must pass the production root check.
+    let realCloudParent = ProcessInfo.processInfo
+        .environment["RIMES_CAPSULE_SYNC_SMOKE_CLOUD_PARENT"]
+        .map { URL(fileURLWithPath: $0, isDirectory: true) }
+    let cloudRoot = realCloudParent.map {
+        $0.appendingPathComponent(
+            "rimes-capsule-sync-smoke-\(UUID().uuidString)",
+            isDirectory: true
+        )
+    } ?? fixtureRoot.appendingPathComponent(
         "fake-icloud",
         isDirectory: true
     )
-    defer { try? fileManager.removeItem(at: fixtureRoot) }
+    defer {
+        try? fileManager.removeItem(at: fixtureRoot)
+        if realCloudParent != nil,
+           ProcessInfo.processInfo
+            .environment["RIMES_CAPSULE_SYNC_SMOKE_KEEP_CLOUD"] == nil {
+            try? fileManager.removeItem(at: cloudRoot)
+        }
+    }
 
     let baseDate = Date(timeIntervalSince1970: 1_788_200_000)
     let clockA = CapsuleCloudSyncSmokeClock(baseDate)
@@ -49,6 +68,14 @@ func runCapsuleCloudSyncSmokeTest() -> Bool {
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
+        if realCloudParent != nil {
+            _ = try CapsuleCloudSyncRootValidator.validate(
+                cloudRoot,
+                localCapsuleRoot: localARoot,
+                requireUbiquitous: true
+            )
+            print("real cloud folder accepted: \(cloudRoot.path)")
+        }
         try capsuleCloudSyncSmokeMakeEmpty(storeA)
         try capsuleCloudSyncSmokeMakeEmpty(storeB)
 
@@ -1436,8 +1463,201 @@ func runCapsuleCloudSyncSmokeTest() -> Bool {
         )
     }
 
-    print("Capsule iCloud sync smoke: OK")
+    if let failure = capsuleCloudSyncPlainFolderScenarios() {
+        return capsuleCloudSyncSmokeFail(failure)
+    }
+    if let failure = capsuleCloudSyncLineageScenarios() {
+        return capsuleCloudSyncSmokeFail(failure)
+    }
+
+    print("Capsule cloud-folder sync smoke: OK")
     return true
+}
+
+/// Ordinary folders mirrored by Syncthing, 坚果云 and similar tools: they
+/// need an explicit opt-in, may hold tool metadata, deliver files in any
+/// order, and leave renamed conflict copies beside records.
+private func capsuleCloudSyncPlainFolderScenarios() -> String? {
+    let fileManager = FileManager.default
+    let root = fileManager.temporaryDirectory.appendingPathComponent(
+        "rimes-capsule-plain-folder-smoke-\(UUID().uuidString)",
+        isDirectory: true
+    )
+    defer { try? fileManager.removeItem(at: root) }
+    let cloudRoot = root.appendingPathComponent("Sync", isDirectory: true)
+    let localA = root.appendingPathComponent("a/capsule", isDirectory: true)
+    let localB = root.appendingPathComponent("b/capsule", isDirectory: true)
+    let baseDate = Date(timeIntervalSince1970: 1_788_300_000)
+    let clock = CapsuleCloudSyncSmokeClock(baseDate)
+    let storeA = CapsuleContentStore(rootURL: localA, now: { clock.value })
+    let storeB = CapsuleContentStore(rootURL: localB, now: { clock.value })
+    do {
+        try fileManager.createDirectory(
+            at: cloudRoot.appendingPathComponent(".stfolder"),
+            withIntermediateDirectories: true
+        )
+        try Data("// syncthing\n".utf8).write(
+            to: cloudRoot.appendingPathComponent(".stignore")
+        )
+        try capsuleCloudSyncSmokeMakeEmpty(storeA)
+        try capsuleCloudSyncSmokeMakeEmpty(storeB)
+
+        do {
+            _ = try CapsuleCloudSyncRootValidator.validate(
+                cloudRoot,
+                localCapsuleRoot: localA,
+                requireUbiquitous: true
+            )
+            return "plain folder accepted without confirmation"
+        } catch CapsuleCloudSyncError.notCloudManaged {
+        }
+        _ = try CapsuleCloudSyncRootValidator.validate(
+            cloudRoot,
+            localCapsuleRoot: localA,
+            requireUbiquitous: false
+        )
+
+        let libraryID = try CapsuleCloudSyncEngine.prepareLibrary(at: cloudRoot)
+        let engineA = CapsuleCloudSyncEngine(
+            contentStore: storeA,
+            localRootURL: localA,
+            cloudRootURL: cloudRoot,
+            stateURL: root.appendingPathComponent("a/sync/state.json"),
+            libraryID: libraryID,
+            now: { clock.value }
+        )
+        let engineB = CapsuleCloudSyncEngine(
+            contentStore: storeB,
+            localRootURL: localB,
+            cloudRootURL: cloudRoot,
+            stateURL: root.appendingPathComponent("b/sync/state.json"),
+            libraryID: libraryID,
+            now: { clock.value }
+        )
+
+        // A sync tool's renamed copy must be kept as a conflict, not halt sync.
+        let note = try storeA.put(CapsuleContentWriteRequest(
+            type: .note,
+            title: "Plain folder note",
+            content: "from device A"
+        ))
+        _ = try engineA.synchronize()
+        let entries = cloudRoot.appendingPathComponent("v1/entries")
+        let canonical = entries.appendingPathComponent(
+            "\(note.id.uuidString.lowercased()).md"
+        )
+        let copyData = try Data(contentsOf: canonical)
+        let syncthingCopy = entries.appendingPathComponent(
+            "\(note.id.uuidString.lowercased()).sync-conflict-20261204-101010-ABCDEFG.md"
+        )
+        try copyData.write(to: syncthingCopy)
+        let tombstoneCopy = cloudRoot.appendingPathComponent(
+            "v1/tombstones/\(note.id.uuidString.lowercased()) (conflicted copy 2026-12-04).json"
+        )
+        try Data("{}".utf8).write(to: tombstoneCopy)
+        let download = try engineB.synchronize()
+        let retained = cloudRoot.appendingPathComponent(
+            "v1/conflicts/\(note.id.uuidString.lowercased())"
+        )
+        let retainedNames = (try? fileManager.contentsOfDirectory(
+            atPath: retained.path
+        )) ?? []
+        guard download.downloaded == 1,
+              download.conflicts >= 2,
+              !fileManager.fileExists(atPath: syncthingCopy.path),
+              !fileManager.fileExists(atPath: tombstoneCopy.path),
+              retainedNames.filter({ $0.contains("-sync-tool-") }).count == 2,
+              try storeB.record(id: note.id).content == "from device A" else {
+            return "sync-tool conflict copies are retained without stopping sync"
+        }
+
+        // An entry can arrive before its media file.
+        let source = root.appendingPathComponent("fixture.png")
+        try Data([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01])
+            .write(to: source)
+        clock.value = baseDate.addingTimeInterval(10)
+        let image = try storeA.put(CapsuleContentWriteRequest(
+            type: .image,
+            title: "Plain folder image",
+            content: source.path
+        ))
+        _ = try engineA.synchronize()
+        let assets = cloudRoot.appendingPathComponent("v1/assets")
+        guard let assetName = try fileManager.contentsOfDirectory(
+            atPath: assets.path
+        ).first(where: { $0.hasSuffix(".png") }) else {
+            return "plain folder image upload"
+        }
+        let assetURL = assets.appendingPathComponent(assetName)
+        let held = root.appendingPathComponent("held-asset")
+        try fileManager.moveItem(at: assetURL, to: held)
+        let early = try engineB.synchronize()
+        guard early.deferred >= 1,
+              capsuleCloudSyncSmokeRecordIsAbsent(image.id, in: storeB) else {
+            return "entry ahead of its media file is deferred"
+        }
+        try fileManager.moveItem(at: held, to: assetURL)
+        let late = try engineB.synchronize()
+        guard late.downloaded == 1,
+              (try? storeB.record(id: image.id)) != nil else {
+            return "deferred media applies once the file arrives"
+        }
+
+        // The confirmation is remembered across restarts.
+        let configDirectory = root.appendingPathComponent("a/capsule-sync")
+        let controller = CapsuleCloudSyncController(
+            contentStore: storeA,
+            localRootURL: localA,
+            configurationDirectoryURL: configDirectory,
+            requireUbiquitousRoot: true
+        )
+        guard case .failure(CapsuleCloudSyncError.notCloudManaged)? =
+                capsuleCloudSyncSmokeConfigure(controller, cloudRoot, false) else {
+            return "controller asks before using a plain folder"
+        }
+        guard case .success? =
+                capsuleCloudSyncSmokeConfigure(controller, cloudRoot, true) else {
+            return "controller accepts a confirmed plain folder"
+        }
+        let restarted = CapsuleCloudSyncController(
+            contentStore: storeA,
+            localRootURL: localA,
+            configurationDirectoryURL: configDirectory,
+            requireUbiquitousRoot: true
+        )
+        restarted.start()
+        let deadline = Date().addingTimeInterval(15)
+        while Date() < deadline,
+              !restarted.status.isConfigured
+                || restarted.status.phase == .syncing
+                || restarted.status.phase == .idle {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        }
+        guard restarted.status.isConfigured,
+              restarted.status.phase == .synced else {
+            return "confirmed plain folder restores after restart (\(restarted.status.phase.rawValue): \(restarted.status.message))"
+        }
+    } catch {
+        return "plain folder: \(error.localizedDescription)"
+    }
+    return nil
+}
+
+private func capsuleCloudSyncSmokeConfigure(
+    _ controller: CapsuleCloudSyncController,
+    _ folder: URL,
+    _ allowPlainFolder: Bool
+) -> Result<Void, Error>? {
+    var outcome: Result<Void, Error>?
+    controller.configure(
+        folderURL: folder,
+        allowPlainFolder: allowPlainFolder
+    ) { outcome = $0 }
+    let deadline = Date().addingTimeInterval(15)
+    while outcome == nil, Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    }
+    return outcome
 }
 
 private final class CapsuleCloudSyncSmokeClock {
@@ -1657,4 +1877,112 @@ private func capsuleCloudSyncSmokeAssetName(in entryURL: URL) throws -> String {
 private func capsuleCloudSyncSmokeFail(_ message: String) -> Bool {
     print("FAILED: \(message)")
     return false
+}
+
+/// Providers such as Google Drive keep the last writer without a conflict
+/// copy. A device must notice when the version it last synchronized was
+/// replaced by a writer that never saw it, and keep its copy as a conflict,
+/// while ordinary later edits and external Markdown edits stay conflict-free.
+private func capsuleCloudSyncLineageScenarios() -> String? {
+    let fileManager = FileManager.default
+    let root = fileManager.temporaryDirectory.appendingPathComponent(
+        "rimes-capsule-lineage-smoke-\(UUID().uuidString)",
+        isDirectory: true
+    )
+    defer { try? fileManager.removeItem(at: root) }
+    let cloudRoot = root.appendingPathComponent("cloud", isDirectory: true)
+    let localA = root.appendingPathComponent("a/capsule", isDirectory: true)
+    let localB = root.appendingPathComponent("b/capsule", isDirectory: true)
+    let clock = CapsuleCloudSyncSmokeClock(Date(timeIntervalSince1970: 1_788_400_000))
+    let storeA = CapsuleContentStore(rootURL: localA, now: { clock.value })
+    let storeB = CapsuleContentStore(rootURL: localB, now: { clock.value })
+    func tick() { clock.value = clock.value.addingTimeInterval(5) }
+    do {
+        try fileManager.createDirectory(at: cloudRoot, withIntermediateDirectories: true)
+        try capsuleCloudSyncSmokeMakeEmpty(storeA)
+        try capsuleCloudSyncSmokeMakeEmpty(storeB)
+        let libraryID = try CapsuleCloudSyncEngine.prepareLibrary(at: cloudRoot)
+        let engineA = CapsuleCloudSyncEngine(
+            contentStore: storeA, localRootURL: localA, cloudRootURL: cloudRoot,
+            stateURL: root.appendingPathComponent("a/sync/state.json"),
+            libraryID: libraryID, now: { clock.value })
+        let engineB = CapsuleCloudSyncEngine(
+            contentStore: storeB, localRootURL: localB, cloudRootURL: cloudRoot,
+            stateURL: root.appendingPathComponent("b/sync/state.json"),
+            libraryID: libraryID, now: { clock.value })
+        let note = try storeA.put(CapsuleContentWriteRequest(
+            type: .note, title: "Lineage note", content: "v1"))
+        _ = try engineA.synchronize()
+        _ = try engineB.synchronize()
+        let entry = cloudRoot.appendingPathComponent(
+            "v1/entries/\(note.id.uuidString.lowercased()).md")
+        let conflicts = cloudRoot.appendingPathComponent(
+            "v1/conflicts/\(note.id.uuidString.lowercased())")
+        func conflictNames() -> [String] {
+            ((try? fileManager.contentsOfDirectory(atPath: conflicts.path)) ?? []).sorted()
+        }
+        func edit(_ store: CapsuleContentStore, _ content: String) throws {
+            tick()
+            _ = try store.put(CapsuleContentWriteRequest(
+                id: note.id, type: .note, title: "Lineage note", content: content))
+        }
+        guard String(decoding: try Data(contentsOf: entry), as: UTF8.self)
+                .contains("sync_lineage: ") else {
+            return "uploaded entries carry sync_lineage"
+        }
+
+        // Ordinary sequence: B edits after seeing A's version.
+        try edit(storeB, "v2 from B")
+        _ = try engineB.synchronize()
+        let sequential = try engineA.synchronize()
+        guard sequential.downloaded == 1, conflictNames().isEmpty,
+              try storeA.record(id: note.id).content == "v2 from B" else {
+            return "sequential edit stays conflict-free"
+        }
+
+        // External Markdown edit that keeps the front matter.
+        let external = String(decoding: try Data(contentsOf: entry), as: UTF8.self)
+            .replacingOccurrences(of: "v2 from B", with: "v3 edited in Obsidian")
+        try Data(external.utf8).write(to: entry)
+        let externalSync = try engineA.synchronize()
+        _ = try engineB.synchronize()
+        guard externalSync.downloaded == 1, conflictNames().isEmpty,
+              try storeA.record(id: note.id).content == "v3 edited in Obsidian" else {
+            return "external Markdown edit stays conflict-free"
+        }
+
+        // Provider race: B writes on top of v3 without seeing A's v4, and the
+        // provider keeps B's later write.
+        try edit(storeB, "v4 from B, blind")
+        _ = try engineB.synchronize()
+        let blindWrite = try Data(contentsOf: entry)
+        try edit(storeA, "v4 from A")
+        let beforeA = try engineA.synchronize()
+        guard beforeA.conflicts >= 1 else {
+            // A sees B's write and keeps its own as an ordinary conflict.
+            return "control: A observes B's write"
+        }
+        // Reset and replay the race in the order the provider applied it.
+        let names = conflictNames()
+        for name in names {
+            try fileManager.removeItem(at: conflicts.appendingPathComponent(name))
+        }
+        try edit(storeA, "v5 from A")
+        let uploadA = try engineA.synchronize()
+        guard uploadA.uploaded == 1 else { return "A uploads v5" }
+        try blindWrite.write(to: entry)
+        let raced = try engineA.synchronize()
+        let retained = conflictNames()
+        guard raced.downloaded == 1,
+              retained.contains(where: { $0.contains("local-overwritten-unseen") }),
+              try storeA.record(id: note.id).content == "v4 from B, blind",
+              let copy = retained.first(where: { $0.contains("local-overwritten-unseen") }),
+              String(decoding: try Data(contentsOf: conflicts.appendingPathComponent(copy)),
+                     as: UTF8.self).contains("v5 from A") else {
+            return "blind overwrite keeps the overwritten version as a conflict (\(retained))"
+        }
+    } catch {
+        return "lineage: \(error.localizedDescription)"
+    }
+    return nil
 }

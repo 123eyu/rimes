@@ -37,7 +37,7 @@ struct CapsuleCloudSyncStatus: Equatable {
         phase: .unconfigured,
         configured: false,
         folderName: nil,
-        message: "iCloud 未设置",
+        message: "云端同步未设置",
         lastSyncedAt: nil,
         conflictCount: 0,
         deferredCount: 0
@@ -54,6 +54,7 @@ struct CapsuleCloudSyncResult: Equatable {
 
 enum CapsuleCloudSyncError: LocalizedError {
     case invalidRoot(String)
+    case notCloudManaged(String)
     case unavailable(String)
     case mediaUnavailable(String)
     case unsafeItem(String)
@@ -64,19 +65,21 @@ enum CapsuleCloudSyncError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case let .invalidRoot(message):
-            return "iCloud 同步目录无效：\(message)"
+            return "云端同步文件夹无效：\(message)"
+        case let .notCloudManaged(message):
+            return message
         case let .unavailable(message):
-            return "iCloud Drive 不可用：\(message)"
+            return "云端文件夹不可用：\(message)"
         case let .mediaUnavailable(message):
             return "媒体文件暂不可用：\(message)"
         case let .unsafeItem(path):
-            return "iCloud 同步发现不安全文件：\(path)"
+            return "云端同步发现不安全文件：\(path)"
         case let .malformedDocument(path):
-            return "iCloud Capsule 文档格式无效：\(path)"
+            return "云端 Capsule 文档格式无效：\(path)"
         case let .conflict(message):
-            return "iCloud 同步期间内容又发生变化：\(message)"
+            return "云端同步期间内容又发生变化：\(message)"
         case let .fileOperation(message):
-            return "iCloud 同步文件操作失败：\(message)"
+            return "云端同步文件操作失败：\(message)"
         }
     }
 }
@@ -101,6 +104,8 @@ private struct CapsuleCloudEntryState: Codable, Equatable {
     var tombstoneRevision: String?
     var localAssetFingerprint: String? = nil
     var localAssetPathHash: String? = nil
+    /// Lineage stamp of the cloud version at cloudRevision, when it had one.
+    var cloudStamp: String? = nil
 }
 
 private struct CapsuleCloudDeletionConflict: Codable, Equatable {
@@ -149,6 +154,9 @@ private struct CapsuleCloudSyncConfiguration: Codable, Equatable {
     let libraryID: UUID
     let folderPath: String
     let bookmark: Data
+    /// Set when the user confirmed an ordinary folder mirrored by a sync
+    /// tool such as Syncthing. Absent in configurations saved before.
+    var allowsPlainFolder: Bool? = nil
 }
 
 private struct CapsuleCloudParsedDocument {
@@ -162,6 +170,11 @@ private struct CapsuleCloudParsedDocument {
     let data: Data
     let revision: String
     let frontMatterLines: [String]
+    /// Write stamps, newest first: this version's own stamp, then those of
+    /// the versions it was written on top of. Nil for documents written
+    /// before lineage existed. Editors that keep front matter keep the
+    /// stamps, so their edits count as descendants of the stamped write.
+    let lineage: [String]?
 }
 
 private struct CapsuleCloudLoadedTombstone {
@@ -214,6 +227,52 @@ private struct CapsuleCloudLayout {
     }
 }
 
+/// Folder-sync clients whose folders the root validator accepts: macOS
+/// marks iCloud Drive and every File Provider client (the folders under
+/// ~/Library/CloudStorage) as ubiquitous. Plain mirrored folders are not.
+enum CapsuleCloudProviders {
+    static let commercial = [
+        "iCloud Drive", "Google Drive", "Dropbox", "OneDrive", "Box",
+    ]
+    static let selfHosted = ["Nextcloud", "Synology Drive", "Seafile（SeaDrive）"]
+    /// Tools that mirror an ordinary folder. macOS does not mark these as
+    /// cloud items, so choosing one needs an explicit confirmation.
+    static let folderSync = ["Syncthing", "坚果云", "Resilio Sync"]
+
+    static var summary: String {
+        "商用云盘：\(commercial.joined(separator: "、"))\n"
+            + "自建服务：\(selfHosted.joined(separator: "、"))\n"
+            + "同步文件夹：\(folderSync.joined(separator: "、")) 等（选择时需确认）"
+    }
+
+    static func plainFolderMessage(_ folderName: String) -> String {
+        "“\(folderName)”不在 macOS 识别的云盘中。只有当它由 \(folderSync.joined(separator: "、")) 等同步工具管理时，内容才会同步到其他设备；否则只保存在这台 Mac 上。"
+    }
+
+    static let panelTitle = "选择 Capsule 云端同步文件夹"
+}
+
+/// Recognises the renamed copies folder-sync tools leave beside a record
+/// when two devices change it at once: Syncthing's
+/// `<id>.sync-conflict-<date>-<device>.md`, Dropbox's `<id> (… conflicted
+/// copy …).md`, and similar names that keep the record ID as a prefix.
+enum CapsuleCloudSyncToolCopy {
+    static func recordID(of url: URL, canonicalExtension: String) -> UUID? {
+        let name = url.lastPathComponent
+        let canonicalStem = url.deletingPathExtension().lastPathComponent
+        if url.pathExtension.lowercased() == canonicalExtension,
+           UUID(uuidString: canonicalStem) != nil {
+            return nil
+        }
+        guard name.count > 36,
+              let id = UUID(uuidString: String(name.prefix(36))),
+              name.lowercased().hasSuffix(".\(canonicalExtension)") else {
+            return nil
+        }
+        return id
+    }
+}
+
 enum CapsuleCloudSyncRootValidator {
     static func validate(
         _ candidate: URL,
@@ -256,7 +315,7 @@ enum CapsuleCloudSyncRootValidator {
         ].map { $0.standardizedFileURL.resolvingSymlinksInPath() }
         guard !disallowed.contains(where: { $0.path == resolved.path }) else {
             throw CapsuleCloudSyncError.invalidRoot(
-                "请选择 iCloud Drive 内专门用于 Capsule 的子文件夹"
+                "请在云盘文件夹内新建一个专门用于 Capsule 的子文件夹"
             )
         }
         guard fileManager.isWritableFile(atPath: resolved.path) else {
@@ -278,8 +337,10 @@ enum CapsuleCloudSyncRootValidator {
             guard values.isDirectory == true,
                   values.isSymbolicLink != true,
                   values.isUbiquitousItem == true else {
-                throw CapsuleCloudSyncError.invalidRoot(
-                    "该文件夹未被 macOS 标记为 iCloud Drive 项目"
+                throw CapsuleCloudSyncError.notCloudManaged(
+                    CapsuleCloudProviders.plainFolderMessage(
+                        resolved.lastPathComponent
+                    )
                 )
             }
         }
@@ -410,7 +471,7 @@ private enum CapsuleCloudIO {
         }
         guard let result else {
             throw CapsuleCloudSyncError.fileOperation(
-                "iCloud 协调读取没有返回结果"
+                "云端协调读取没有返回结果"
             )
         }
         return try result.get()
@@ -669,8 +730,43 @@ private enum CapsuleCloudDocumentCodec {
             projectName: projectName.flatMap { $0 },
             data: data,
             revision: CapsuleCloudIO.revision(data),
-            frontMatterLines: Array(lines[0...end])
+            frontMatterLines: Array(lines[0...end]),
+            lineage: header.scalar("sync_lineage").map {
+                $0.split(separator: ",").map(String.init)
+            }
         )
+    }
+
+    static let lineageDepth = 16
+
+    static func newLineageStamp() -> String {
+        String(UUID().uuidString.lowercased()
+            .replacingOccurrences(of: "-", with: "").prefix(16))
+    }
+
+    /// Replaces the document's sync_lineage with the given ancestry.
+    static func withLineage(_ data: Data, _ lineage: [String]) throws -> Data {
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw CapsuleCloudSyncError.malformedDocument("sync_lineage")
+        }
+        var lines = text.split(
+            separator: "\n",
+            omittingEmptySubsequences: false
+        ).map(String.init)
+        guard lines.first == "---",
+              var end = lines.dropFirst().firstIndex(of: "---") else {
+            throw CapsuleCloudSyncError.malformedDocument("sync_lineage")
+        }
+        for index in stride(from: end - 1, to: 0, by: -1)
+            where frontMatterKey(lines[index]) == "sync_lineage" {
+            lines.remove(at: index)
+            end -= 1
+        }
+        lines.insert(
+            "sync_lineage: \(encodeScalar(lineage.joined(separator: ",")))",
+            at: end
+        )
+        return Data(lines.joined(separator: "\n").utf8)
     }
 
     static func cloudData(
@@ -767,7 +863,7 @@ private enum CapsuleCloudDocumentCodec {
         let comparable: [String] = lines.enumerated().compactMap {
             index, line -> String? in
             if index > 0, index < end,
-               frontMatterKey(line) == "updated_at" {
+               ["updated_at", "sync_lineage"].contains(frontMatterKey(line)) {
                 return nil
             }
             return line
@@ -884,8 +980,10 @@ final class CapsuleCloudSyncEngine {
             ],
             options: []
         )
+        // Hidden items are sync-tool metadata (Syncthing's .stfolder and
+        // .stignore, Finder's .DS_Store), not user content.
         let meaningfulItems = rootItems.filter {
-            ![".DS_Store", ".localized"].contains($0.lastPathComponent)
+            !$0.lastPathComponent.hasPrefix(".")
         }
         if FileManager.default.fileExists(atPath: layout.markerURL.path) {
             try CapsuleCloudIO.requireDirectory(
@@ -1318,6 +1416,19 @@ final class CapsuleCloudSyncEngine {
                         deferredIDs.insert(id)
                         continue
                     }
+                    if let lineage = cloud.lineage,
+                       let seen = baseline?.cloudStamp,
+                       !lineage.contains(seen) {
+                        // The writer never saw the version this device last
+                        // synchronized; keep that version as a conflict.
+                        try archiveLocalConflict(
+                            local,
+                            id: id,
+                            origin: "local-overwritten-unseen",
+                            assetObservation: assetObservation
+                        )
+                        conflicts += 1
+                    }
                     let applied = try download(
                         cloud,
                         replacing: local
@@ -1351,6 +1462,13 @@ final class CapsuleCloudSyncEngine {
                 entry.localAssetFingerprint = nil
                 entry.localAssetPathHash = nil
             }
+            state.entries[key] = entry
+        }
+        for (id, cloud) in cloudDocuments {
+            let key = id.uuidString.lowercased()
+            guard var entry = state.entries[key],
+                  entry.cloudRevision == cloud.revision else { continue }
+            entry.cloudStamp = cloud.lineage?.first
             state.entries[key] = entry
         }
         try writeState(state)
@@ -1507,6 +1625,13 @@ final class CapsuleCloudSyncEngine {
         }
         var documents: [UUID: CapsuleCloudParsedDocument] = [:]
         for url in urls {
+            if let id = CapsuleCloudSyncToolCopy.recordID(
+                of: url,
+                canonicalExtension: "md"
+            ) {
+                try retainSyncToolCopy(url, id: id, fileExtension: "md")
+                continue
+            }
             guard url.pathExtension.lowercased() == "md" else {
                 throw CapsuleCloudSyncError.unsafeItem(url.path)
             }
@@ -1545,6 +1670,13 @@ final class CapsuleCloudSyncEngine {
         }
         var result: [UUID: CapsuleCloudLoadedTombstone] = [:]
         for url in urls {
+            if let id = CapsuleCloudSyncToolCopy.recordID(
+                of: url,
+                canonicalExtension: "json"
+            ) {
+                try retainSyncToolCopy(url, id: id, fileExtension: "json")
+                continue
+            }
             guard url.pathExtension.lowercased() == "json",
                   let fileID = UUID(
                     uuidString: url.deletingPathExtension().lastPathComponent
@@ -1688,12 +1820,25 @@ final class CapsuleCloudSyncEngine {
                 throw error
             }
         }
+        // Record which cloud version this write descends from, so a device
+        // whose last-seen version is missing from the chain can tell it was
+        // overwritten unseen (providers such as Google Drive keep the last
+        // writer without leaving a conflict copy).
+        let lineage = Array(
+            ([CapsuleCloudDocumentCodec.newLineageStamp()]
+                + (cloud?.lineage ?? []))
+                .prefix(CapsuleCloudDocumentCodec.lineageDepth)
+        )
+        let stamped = try CapsuleCloudDocumentCodec.parse(
+            CapsuleCloudDocumentCodec.withLineage(payload.data, lineage),
+            fileURL: cloudLayout.entryURL(id: local.record.summary.id)
+        )
         try CapsuleCloudIO.coordinatedWrite(
-            payload.data,
+            stamped.data,
             to: cloudLayout.entryURL(id: local.record.summary.id),
             expectedRevision: cloud?.revision
         )
-        return payload
+        return stamped
     }
 
     private func download(
@@ -1787,7 +1932,11 @@ final class CapsuleCloudSyncEngine {
     }
 
     private func cloudAssetIsAwaitingDownload(_ url: URL) -> Bool {
-        guard fileManager.isUbiquitousItem(at: url) else { return false }
+        // In a folder mirrored by a sync tool, an entry can arrive before its
+        // media file; treat the missing file like a pending download.
+        guard fileManager.isUbiquitousItem(at: url) else {
+            return !fileManager.fileExists(atPath: url.path)
+        }
         try? fileManager.startDownloadingUbiquitousItem(at: url)
         let values = try? url.resourceValues(forKeys: [
             .ubiquitousItemDownloadingStatusKey,
@@ -2133,6 +2282,37 @@ final class CapsuleCloudSyncEngine {
         )
     }
 
+    /// Moves a sync tool's renamed copy into conflicts/<id>/ so both sides
+    /// of the edit are kept and counted instead of stopping the sync.
+    private func retainSyncToolCopy(
+        _ url: URL,
+        id: UUID,
+        fileExtension: String
+    ) throws {
+        let data = try CapsuleCloudIO.coordinatedRead(
+            url,
+            maximumBytes: CapsuleContentStore.maximumDocumentBytes
+        )
+        let directory = cloudLayout.conflictsURL.appendingPathComponent(
+            id.uuidString.lowercased(),
+            isDirectory: true
+        )
+        try CapsuleCloudIO.ensureDirectory(directory)
+        let milliseconds = Int64(now().timeIntervalSince1970 * 1_000)
+        let destination = directory.appendingPathComponent(
+            "\(milliseconds)-sync-tool-\(UUID().uuidString.lowercased()).\(fileExtension)"
+        )
+        try CapsuleCloudIO.coordinatedWrite(
+            data,
+            to: destination,
+            expectedRevision: nil
+        )
+        try CapsuleCloudIO.coordinatedRemove(
+            url,
+            expectedRevision: CapsuleCloudIO.revision(data)
+        )
+    }
+
     private func retainedConflictCount() throws -> Int {
         try CapsuleCloudIO.requireDirectory(cloudLayout.conflictsURL)
         let directories = try fileManager.contentsOfDirectory(
@@ -2207,13 +2387,13 @@ private final class CapsuleCloudSyncConfigurationStore {
             )
         } catch {
             throw CapsuleCloudSyncError.fileOperation(
-                "本机 iCloud 同步配置损坏"
+                "本机云端同步配置损坏"
             )
         }
         guard configuration.version == 1,
               configuration.enabled else {
             throw CapsuleCloudSyncError.fileOperation(
-                "本机 iCloud 同步配置版本不兼容"
+                "本机云端同步配置版本不兼容"
             )
         }
         return configuration
@@ -2221,7 +2401,8 @@ private final class CapsuleCloudSyncConfigurationStore {
 
     func save(
         folderURL: URL,
-        libraryID: UUID
+        libraryID: UUID,
+        allowsPlainFolder: Bool
     ) throws -> CapsuleCloudSyncConfiguration {
         try CapsuleCloudIO.ensureDirectory(directoryURL)
         let bookmark: Data
@@ -2233,7 +2414,7 @@ private final class CapsuleCloudSyncConfigurationStore {
             )
         } catch {
             throw CapsuleCloudSyncError.fileOperation(
-                "无法保存 iCloud 文件夹书签"
+                "无法保存云端文件夹书签"
             )
         }
         let configuration = CapsuleCloudSyncConfiguration(
@@ -2241,7 +2422,8 @@ private final class CapsuleCloudSyncConfigurationStore {
             enabled: true,
             libraryID: libraryID,
             folderPath: folderURL.path,
-            bookmark: bookmark
+            bookmark: bookmark,
+            allowsPlainFolder: allowsPlainFolder ? true : nil
         )
         let data = try CapsuleCloudIO.jsonData(configuration)
         try CapsuleCloudIO.atomicWrite(data, to: configurationURL)
@@ -2369,6 +2551,7 @@ final class CapsuleCloudSyncController {
     private var engine: CapsuleCloudSyncEngine?
     private var configuredFolderURL: URL?
     private var configuredLibraryID: UUID?
+    private var configuredAllowsPlainFolder = false
     private var presenter: CapsuleCloudFilePresenter?
     private var timer: DispatchSourceTimer?
     private var observers: [NSObjectProtocol] = []
@@ -2436,6 +2619,7 @@ final class CapsuleCloudSyncController {
 
     func configure(
         folderURL: URL,
+        allowPlainFolder: Bool = false,
         completion: ((Result<Void, Error>) -> Void)? = nil
     ) {
         queue.async { [weak self] in
@@ -2446,14 +2630,17 @@ final class CapsuleCloudSyncController {
                     folderURL,
                     localCapsuleRoot: self.localRootURL,
                     requireUbiquitous: self.requireUbiquitousRoot
+                        && !allowPlainFolder
                 )
                 let libraryID = try CapsuleCloudSyncEngine.prepareLibrary(
                     at: root
                 )
                 _ = try self.configurationStore.save(
                     folderURL: root,
-                    libraryID: libraryID
+                    libraryID: libraryID,
+                    allowsPlainFolder: allowPlainFolder
                 )
+                self.configuredAllowsPlainFolder = allowPlainFolder
                 self.installEngine(
                     rootURL: root,
                     libraryID: libraryID
@@ -2541,11 +2728,13 @@ final class CapsuleCloudSyncController {
             let resolved = try configurationStore.resolveFolder(
                 from: configuration
             )
+            let allowsPlainFolder = configuration.allowsPlainFolder == true
             let root = try CapsuleCloudSyncRootValidator.validate(
                 resolved.url,
                 localCapsuleRoot: localRootURL,
-                requireUbiquitous: requireUbiquitousRoot
+                requireUbiquitous: requireUbiquitousRoot && !allowsPlainFolder
             )
+            configuredAllowsPlainFolder = allowsPlainFolder
             let libraryID = try CapsuleCloudSyncEngine.prepareLibrary(
                 at: root,
                 preferredLibraryID: configuration.libraryID
@@ -2553,7 +2742,8 @@ final class CapsuleCloudSyncController {
             if resolved.stale {
                 _ = try configurationStore.save(
                     folderURL: root,
-                    libraryID: libraryID
+                    libraryID: libraryID,
+                    allowsPlainFolder: allowsPlainFolder
                 )
             }
             installEngine(rootURL: root, libraryID: libraryID)
@@ -2625,6 +2815,7 @@ final class CapsuleCloudSyncController {
                     newURL,
                     localCapsuleRoot: self.localRootURL,
                     requireUbiquitous: self.requireUbiquitousRoot
+                        && !self.configuredAllowsPlainFolder
                 )
                 let preparedID = try CapsuleCloudSyncEngine.prepareLibrary(
                     at: root,
@@ -2632,7 +2823,8 @@ final class CapsuleCloudSyncController {
                 )
                 _ = try self.configurationStore.save(
                     folderURL: root,
-                    libraryID: preparedID
+                    libraryID: preparedID,
+                    allowsPlainFolder: self.configuredAllowsPlainFolder
                 )
                 self.installEngine(rootURL: root, libraryID: preparedID)
                 self.publish(
@@ -2836,6 +3028,47 @@ final class CapsuleCloudSyncController {
                 name: .capsuleCloudSyncStatusDidChange,
                 object: self
             )
+        }
+    }
+}
+
+/// Shared folder-choice flow for Settings and the Capsule window: an
+/// ordinary folder (Syncthing, 坚果云, …) is accepted only after the user
+/// confirms it is mirrored by a sync tool.
+enum CapsuleCloudFolderSetup {
+    /// `completion` receives nil when the user declines the confirmation.
+    static func configure(
+        _ controller: CapsuleCloudSyncController,
+        folderURL: URL,
+        window: NSWindow?,
+        completion: @escaping (Result<Void, Error>?) -> Void
+    ) {
+        controller.configure(folderURL: folderURL) { result in
+            guard case let .failure(error) = result,
+                  case CapsuleCloudSyncError.notCloudManaged = error else {
+                completion(result)
+                return
+            }
+            let alert = NSAlert()
+            alert.messageText = "使用普通同步文件夹？"
+            alert.informativeText = error.localizedDescription
+            alert.addButton(withTitle: "仍然使用")
+            alert.addButton(withTitle: "取消")
+            let handle: (NSApplication.ModalResponse) -> Void = { response in
+                guard response == .alertFirstButtonReturn else {
+                    completion(nil)
+                    return
+                }
+                controller.configure(
+                    folderURL: folderURL,
+                    allowPlainFolder: true
+                ) { completion($0) }
+            }
+            if let window {
+                alert.beginSheetModal(for: window, completionHandler: handle)
+            } else {
+                handle(alert.runModal())
+            }
         }
     }
 }
